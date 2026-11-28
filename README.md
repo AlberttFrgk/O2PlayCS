@@ -105,3 +105,5 @@ O2Play.exe [-P] [-N<measure>] [-S] [-EX|-NX|-HX] ["<FilePath>"]
 | `-EX` / `-D0` | Loads Easy (EX) difficulty for `.ojn` files | `-EX "song.ojn"` |
 | `-NX` / `-D1` | Loads Normal (NX) difficulty for `.ojn` files | `-NX "song.ojn"` |
 | `-HX` / `-D2` | Loads Hard (HX) difficulty for `.ojn` files | `-HX "song.ojn"` |
+
+Thanks nightshroud to test everything
