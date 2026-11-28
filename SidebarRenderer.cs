@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Numerics;
 using Raylib_cs;
@@ -111,9 +112,7 @@ namespace O2Play
             DrawTextBoxRow(ref _texMeasure, ref _lastMeasure, "   Measure: " + currentMeasure, 136);
             DrawTextBoxRow(ref _texTime, ref _lastTime, "   Time: " + timeStr, 168);
 
-            string bpmStr = Math.Abs(engine.MusicSpeed - 1.0f) > 0.001f
-                ? $"   BPM: {currentBpm:0.0} (Scale: {currentBpm * engine.MusicSpeed:0.0})"
-                : $"   BPM: {currentBpm:0.0}";
+            string bpmStr = FormatBpmDisplay(currentBpm, engine.MusicSpeed, engine.Chart.IsOjn);
             DrawTextBoxRow(ref _texBpm, ref _lastBpm, bpmStr, 200);
 
             string playSpeedStr = Math.Abs(engine.PlaySpeed - 0.25f) < 0.001f ? "0.25" : engine.PlaySpeed.ToString("0.0");
@@ -135,6 +134,39 @@ namespace O2Play
         {
             UpdateCheckboxTexture(ref tex, ref lastCheck, label, isChecked, 187, 19);
             if (tex.HasValue) Raylib.DrawTexture(tex.Value, 202, y, Color.White);
+        }
+
+        public static string FormatBpmDisplay(double currentBpm, float musicSpeed, bool isOjn)
+        {
+            double displayBpm = NormalizeDisplayBpm(currentBpm, isOjn);
+            string formattedBpm = FormatBpmValue(displayBpm);
+            if (Math.Abs(musicSpeed - 1.0f) <= 0.001f)
+            {
+                return $"   BPM: {formattedBpm}";
+            }
+
+            double scaledBpm = displayBpm * Math.Round(musicSpeed, 2);
+            return $"   BPM: {formattedBpm} (Scale: {FormatBpmValue(scaledBpm)})";
+        }
+
+        private static double NormalizeDisplayBpm(double bpm, bool isOjn)
+        {
+            if (!isOjn || !double.IsFinite(bpm) || Math.Abs(bpm) > float.MaxValue)
+            {
+                return bpm;
+            }
+
+            string roundTrip = ((float)bpm).ToString(CultureInfo.InvariantCulture);
+            return double.TryParse(roundTrip, NumberStyles.Float, CultureInfo.InvariantCulture, out double clean)
+                ? clean
+                : bpm;
+        }
+
+        private static string FormatBpmValue(double bpm)
+        {
+            return double.IsFinite(bpm)
+                ? bpm.ToString("0.00##", CultureInfo.InvariantCulture)
+                : bpm.ToString(CultureInfo.InvariantCulture);
         }
 
         private static string ResolveArtistDisplayText(BmsChart chart)
