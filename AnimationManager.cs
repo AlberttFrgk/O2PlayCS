@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace O2Play
 {
@@ -120,6 +121,13 @@ namespace O2Play
         private readonly bool[] _laneHolding = new bool[7];
         private readonly bool[] _keyPressed = new bool[7];
 
+        private BmsChart? _bpmAnimChart;
+        private bool _bpmAnimInitialized;
+        private double _bpmAnimLastTimeMs;
+        private double _bpmAnimPos;
+        private int _bpmAnimBpmIdx;
+        private double _bpmAnimCurrentBpm;
+
         public JudgementIndicator Judgement { get; } = new();
         public ComboCounter Combo { get; } = new();
 
@@ -173,6 +181,95 @@ namespace O2Play
             Array.Clear(_hitEffectTimers, 0, 7);
             Array.Clear(_laneHolding, 0, 7);
             Array.Clear(_keyPressed, 0, 7);
+            ResetBpmAnimation();
+        }
+
+        private void ResetBpmAnimation()
+        {
+            _bpmAnimChart = null;
+            _bpmAnimInitialized = false;
+            _bpmAnimLastTimeMs = 0.0;
+            _bpmAnimPos = 0.0;
+            _bpmAnimBpmIdx = 0;
+            _bpmAnimCurrentBpm = 0.0;
+        }
+
+        public int GetBpmAnimationIndex(BmsChart? chart, double currentTimeSeconds, int maxFrames)
+        {
+            if (chart == null || chart.Notes.Count == 0 || maxFrames <= 0) return 0;
+
+            double baseBpm = chart.GetCommonBpm();
+            if (baseBpm <= 0.0 || !double.IsFinite(baseBpm)) return 0;
+
+            double cycleLength = 6000000.0 / baseBpm;
+            double currentPos = chart.BpmChanges.Count > 1
+                ? GetMultiBpmAnimationPos(chart, currentTimeSeconds * 1000.0, baseBpm)
+                : chart.SecondsToBeat(currentTimeSeconds) * cycleLength;
+
+            double progress = (currentPos % cycleLength) / cycleLength;
+            if (!double.IsFinite(progress)) return 0;
+            if (progress < 0.0) progress += 1.0;
+
+            return (int)(progress * maxFrames) % maxFrames;
+        }
+
+        private double GetMultiBpmAnimationPos(BmsChart chart, double visualPosMs, double baseBpm)
+        {
+            double originTimeMs = chart.BpmChanges[0].TimeSeconds * 1000.0;
+            if (visualPosMs <= originTimeMs)
+            {
+                return (visualPosMs - originTimeMs) * (SanitizeFiniteBpm(chart.BpmChanges[0].Bpm) / baseBpm) * 100.0;
+            }
+
+            EnsureBpmAnimCursorInitialized(chart, visualPosMs, originTimeMs);
+            AdvanceBpmAnimCursor(chart.BpmChanges, visualPosMs, baseBpm);
+            return _bpmAnimPos;
+        }
+
+        private void EnsureBpmAnimCursorInitialized(BmsChart chart, double visualPosMs, double originTimeMs)
+        {
+            if (_bpmAnimInitialized && ReferenceEquals(_bpmAnimChart, chart) && _bpmAnimLastTimeMs <= visualPosMs)
+            {
+                return;
+            }
+
+            _bpmAnimChart = chart;
+            _bpmAnimInitialized = true;
+            _bpmAnimPos = 0.0;
+            _bpmAnimLastTimeMs = originTimeMs;
+            _bpmAnimBpmIdx = 0;
+            _bpmAnimCurrentBpm = SanitizeFiniteBpm(chart.BpmChanges[0].Bpm);
+        }
+
+        private void AdvanceBpmAnimCursor(List<BmsBpmChange> bpmChanges, double visualPosMs, double baseBpm)
+        {
+            while (_bpmAnimLastTimeMs < visualPosMs)
+            {
+                double nextBpmTimeMs = (_bpmAnimBpmIdx + 1 < bpmChanges.Count)
+                    ? bpmChanges[_bpmAnimBpmIdx + 1].TimeSeconds * 1000.0
+                    : double.PositiveInfinity;
+
+                double nextEventTimeMs = Math.Min(nextBpmTimeMs, visualPosMs);
+                if (nextEventTimeMs > _bpmAnimLastTimeMs)
+                {
+                    double speed = _bpmAnimCurrentBpm / baseBpm;
+                    _bpmAnimPos += (nextEventTimeMs - _bpmAnimLastTimeMs) * speed * 100.0;
+                    _bpmAnimLastTimeMs = nextEventTimeMs;
+                }
+
+                while (_bpmAnimBpmIdx + 1 < bpmChanges.Count &&
+                       bpmChanges[_bpmAnimBpmIdx + 1].TimeSeconds * 1000.0 <= _bpmAnimLastTimeMs)
+                {
+                    _bpmAnimBpmIdx++;
+                    _bpmAnimCurrentBpm = SanitizeFiniteBpm(bpmChanges[_bpmAnimBpmIdx].Bpm);
+                }
+            }
+        }
+
+        private static double SanitizeFiniteBpm(double bpm)
+        {
+            double sanitized = BmsChart.SanitizeBpm(bpm);
+            return double.IsFinite(sanitized) && sanitized > 0.0 ? sanitized : 130.0;
         }
 
         public void Update(float dt, int combo)

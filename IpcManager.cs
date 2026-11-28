@@ -38,11 +38,13 @@ namespace O2Play
         [DllImport("user32.dll")]
         private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 
-        [DllImport("user32.dll")]
-        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+        [DllImport("user32.dll", EntryPoint = "AllowSetForegroundWindow")]
+        private static extern bool NativeAllowSetForegroundWindow(int dwProcessId);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        public static bool AllowSetForegroundWindow(int dwProcessId) => NativeAllowSetForegroundWindow(dwProcessId);
 
         private static readonly IntPtr HWND_ALWAYSONTOP = new IntPtr(-1);
         private static readonly IntPtr HWND_NOALWAYSONTOP = new IntPtr(-2);
@@ -63,7 +65,10 @@ namespace O2Play
                 IntPtr insertAfter = alwaysOnTop ? HWND_ALWAYSONTOP : HWND_NOALWAYSONTOP;
                 SetWindowPos(hWnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
-            catch { }
+            catch (Exception)
+            {
+                // Window state toggle is best-effort and may fail if the window is tearing down.
+            }
         }
 
         public static void ForceForegroundWindow(IntPtr hWnd)
@@ -71,34 +76,29 @@ namespace O2Play
             if (hWnd == IntPtr.Zero) return;
             try
             {
-                if (IsIconic(hWnd))
+                ShowWindow(hWnd, IsIconic(hWnd) ? SW_RESTORE : SW_SHOW);
+
+                IntPtr fgWnd = GetForegroundWindow();
+                if (fgWnd == hWnd) return;
+
+                uint fgThread = GetWindowThreadProcessId(fgWnd, IntPtr.Zero);
+                uint appThread = GetWindowThreadProcessId(hWnd, IntPtr.Zero);
+
+                if (fgThread != appThread)
                 {
-                    ShowWindow(hWnd, SW_RESTORE);
+                    AttachThreadInput(fgThread, appThread, true);
+                    SetForegroundWindow(hWnd);
+                    AttachThreadInput(fgThread, appThread, false);
                 }
                 else
                 {
-                    ShowWindow(hWnd, SW_SHOW);
-                }
-
-                IntPtr fgWnd = GetForegroundWindow();
-                if (fgWnd != hWnd)
-                {
-                    uint fgThread = GetWindowThreadProcessId(fgWnd, IntPtr.Zero);
-                    uint appThread = GetWindowThreadProcessId(hWnd, IntPtr.Zero);
-
-                    if (fgThread != appThread)
-                    {
-                        AttachThreadInput(fgThread, appThread, true);
-                        SetForegroundWindow(hWnd);
-                        AttachThreadInput(fgThread, appThread, false);
-                    }
-                    else
-                    {
-                        SetForegroundWindow(hWnd);
-                    }
+                    SetForegroundWindow(hWnd);
                 }
             }
-            catch { }
+            catch (Exception)
+            {
+                // Windows foreground lock restrictions can prevent focus stealing without fatal impact.
+            }
         }
 
         public static bool TryAcquireSingleInstance(out Mutex? mutex)
@@ -137,47 +137,88 @@ namespace O2Play
             }
         }
 
+        private const int MaxIpcPayloadChars = 16384;
+        private const int MaxIpcArgs = 32;
+
         public static void StartIpcServer(Action<string[]> onCommandReceived, CancellationToken token)
         {
-            Task.Run(async () =>
+            Task.Run(() => RunIpcServerLoopAsync(onCommandReceived, token), token);
+        }
+
+        private static async Task RunIpcServerLoopAsync(Action<string[]> onCommandReceived, CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
             {
-                while (!token.IsCancellationRequested)
+                try
                 {
-                    try
-                    {
-                        await using var server = new NamedPipeServerStream(
-                            PipeName,
-                            PipeDirection.In,
-                            NamedPipeServerStream.MaxAllowedServerInstances,
-                            PipeTransmissionMode.Byte,
-                            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-
-                        await server.WaitForConnectionAsync(token);
-
-                        using var reader = new StreamReader(server, Encoding.UTF8);
-                        var list = new List<string>();
-                        string? line;
-                        while ((line = await reader.ReadLineAsync(token)) != null)
-                        {
-                            list.Add(line);
-                        }
-
-                        onCommandReceived(list.ToArray());
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        if (!token.IsCancellationRequested)
-                        {
-                            Logger.Error($"[IPC Server] {ex.Message}");
-                            try { await Task.Delay(100, token); } catch { break; }
-                        }
-                    }
+                    await AcceptAndDispatchClientAsync(onCommandReceived, token);
                 }
-            }, token);
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (token.IsCancellationRequested) break;
+                    Logger.Error($"[IPC Server] {ex.Message}");
+                    if (!await DelayBeforeRetryAsync(token)) break;
+                }
+            }
+        }
+
+        private static async Task AcceptAndDispatchClientAsync(Action<string[]> onCommandReceived, CancellationToken token)
+        {
+            await using var server = new NamedPipeServerStream(
+                PipeName,
+                PipeDirection.In,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+
+            await server.WaitForConnectionAsync(token);
+            string[] args = await ReadIpcArgumentsAsync(server, token);
+            onCommandReceived(args);
+        }
+
+        private static async Task<string[]> ReadIpcArgumentsAsync(NamedPipeServerStream server, CancellationToken token)
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            readCts.CancelAfter(TimeSpan.FromSeconds(3));
+
+            using var reader = new StreamReader(server, Encoding.UTF8);
+            var buffer = new char[4096];
+            var sb = new StringBuilder();
+            while (sb.Length < MaxIpcPayloadChars)
+            {
+                int toRead = Math.Min(buffer.Length, MaxIpcPayloadChars - sb.Length);
+                int read = await reader.ReadAsync(buffer.AsMemory(0, toRead), readCts.Token);
+                if (read == 0) break;
+                sb.Append(buffer, 0, read);
+            }
+
+            var list = new List<string>();
+            using var strReader = new StringReader(sb.ToString());
+            string? line;
+            while (list.Count < MaxIpcArgs && (line = strReader.ReadLine()) != null)
+            {
+                list.Add(line);
+            }
+
+            return list.ToArray();
+        }
+
+        private static async Task<bool> DelayBeforeRetryAsync(CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(100, token);
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                // Server shutdown cancelled the retry delay.
+                return false;
+            }
         }
     }
 }

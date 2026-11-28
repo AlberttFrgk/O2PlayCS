@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 
 namespace O2Play
 {
@@ -80,53 +81,29 @@ namespace O2Play
 
         private int? _playableNoteCount;
         // Total count of playable notes on lanes 1..7, excluding lane 0 keysounds.
-        public int PlayableNoteCount
-        {
-            get
-            {
-                if (!_playableNoteCount.HasValue)
-                {
-                    int count = 0;
-                    for (int i = 0; i < Notes.Count; i++)
-                    {
-                        if (!Notes[i].IsKeysound) count++;
-                    }
-                    _playableNoteCount = count;
-                }
-                return _playableNoteCount.Value;
-            }
-        }
+        public int PlayableNoteCount => _playableNoteCount ??= Notes.Count(n => !n.IsKeysound);
 
         private int? _totalNoteCount;
         // Total note hits including long note tails (Tap = 1 hit, Long note = 2 hits).
-        public int TotalNoteCount
+        public int TotalNoteCount => _totalNoteCount ??= ComputeTotalNoteCount();
+
+        private int ComputeTotalNoteCount()
         {
-            get
+            if (IsOjn && CurrentDifficulty.HasValue)
             {
-                if (!_totalNoteCount.HasValue)
+                int diffIdx = (int)CurrentDifficulty.Value;
+                if (diffIdx >= 0 && diffIdx < DifficultyNoteCounts.Length && DifficultyNoteCounts[diffIdx] > 0)
                 {
-                    if (IsOjn && CurrentDifficulty.HasValue)
-                    {
-                        int diffIdx = (int)CurrentDifficulty.Value;
-                        if (diffIdx >= 0 && diffIdx < DifficultyNoteCounts.Length && DifficultyNoteCounts[diffIdx] > 0)
-                        {
-                            _totalNoteCount = DifficultyNoteCounts[diffIdx];
-                            return _totalNoteCount.Value;
-                        }
-                    }
-                    int total = 0;
-                    for (int i = 0; i < Notes.Count; i++)
-                    {
-                        var n = Notes[i];
-                        if (!n.IsKeysound)
-                        {
-                            total += n.IsLongNote ? 2 : 1;
-                        }
-                    }
-                    _totalNoteCount = total;
+                    return DifficultyNoteCounts[diffIdx];
                 }
-                return _totalNoteCount.Value;
             }
+
+            int total = 0;
+            foreach (var n in Notes.Where(n => !n.IsKeysound))
+            {
+                total += n.IsLongNote ? 2 : 1;
+            }
+            return total;
         }
 
         public void InvalidateNoteCounts()
@@ -161,13 +138,7 @@ namespace O2Play
                 }
             }
 
-            // Handle BPM overflow at int32_t range
-            if (bpm >= int.MaxValue || bpm <= -int.MaxValue)
-            {
-                bpm = bpm % int.MaxValue;
-            }
-
-            return bpm;
+            return SanitizeBpm(bpm);
         }
 
         public double GetBpmAtTick(double tick)
@@ -185,13 +156,7 @@ namespace O2Play
                 }
             }
 
-            // Handle BPM overflow at int32_t range
-            if (bpm >= int.MaxValue || bpm <= -int.MaxValue)
-            {
-                bpm = bpm % int.MaxValue;
-            }
-
-            return bpm;
+            return SanitizeBpm(bpm);
         }
 
         private double? _cachedCommonBpm;
@@ -201,90 +166,95 @@ namespace O2Play
         {
             if (_cachedCommonBpm.HasValue) return _cachedCommonBpm.Value;
 
-            if (BpmChanges.Count == 0)
+            if (BpmChanges.Count == 0 || Notes.Count == 0)
             {
-                double initBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
-                _cachedCommonBpm = (initBpm > 10.0 && !double.IsNaN(initBpm) && !double.IsInfinity(initBpm)) ? initBpm : 140.0;
-                return _cachedCommonBpm.Value;
-            }
-
-            if (Notes.Count == 0)
-            {
-                double initBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
-                _cachedCommonBpm = (initBpm > 10.0 && !double.IsNaN(initBpm) && !double.IsInfinity(initBpm)) ? initBpm : 140.0;
+                _cachedCommonBpm = GetFallbackCommonBpm();
                 return _cachedCommonBpm.Value;
             }
 
             // Find the end time of the last note (matches O2Game: orderedByDescending(m_notes) -> lastObject)
+            double lastTime = GetLastNoteEndTime();
+            if (lastTime <= 0)
+            {
+                _cachedCommonBpm = GetFallbackCommonBpm();
+                return _cachedCommonBpm.Value;
+            }
+
+            Dictionary<double, double> durations = AccumulateBpmDurations(lastTime);
+            if (durations.Count == 0)
+            {
+                _cachedCommonBpm = GetFallbackCommonBpm();
+                return _cachedCommonBpm.Value;
+            }
+
+            double commonBpm = FindLongestDurationBpm(durations);
+            _cachedCommonBpm = IsValidCommonBpm(commonBpm) ? commonBpm : 140.0;
+            return _cachedCommonBpm.Value;
+        }
+
+        private static bool IsValidCommonBpm(double bpm) => bpm > 10.0 && double.IsFinite(bpm);
+
+        private double GetFallbackCommonBpm()
+        {
+            double initBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
+            return IsValidCommonBpm(initBpm) ? initBpm : 140.0;
+        }
+
+        private double GetLastNoteEndTime()
+        {
             double lastTime = 0.0;
             foreach (var note in Notes)
             {
                 double end = note.TimeSeconds + note.DurationSeconds;
                 if (end > lastTime) lastTime = end;
             }
+            return lastTime;
+        }
 
-            if (lastTime <= 0)
-            {
-                double initBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
-                _cachedCommonBpm = (initBpm > 10.0 && !double.IsNaN(initBpm) && !double.IsInfinity(initBpm)) ? initBpm : 140.0;
-                return _cachedCommonBpm.Value;
-            }
-
+        private Dictionary<double, double> AccumulateBpmDurations(double lastTime)
+        {
             var durations = new Dictionary<double, double>();
+            double remainingEndTime = lastTime;
+
             for (int i = BpmChanges.Count - 1; i >= 0; i--)
             {
                 var tp = BpmChanges[i];
-                if (tp.TimeSeconds > lastTime) continue;
+                if (tp.TimeSeconds > remainingEndTime) continue;
 
-                double duration = lastTime - (i == 0 ? 0.0 : tp.TimeSeconds);
-                lastTime = tp.TimeSeconds;
-
-                double bpm = SanitizeBpm(tp.Bpm);
-                if (bpm > 10.0 && !double.IsNaN(bpm) && !double.IsInfinity(bpm))
-                {
-                    if (durations.ContainsKey(bpm))
-                        durations[bpm] += duration;
-                    else
-                        durations[bpm] = duration;
-                }
+                double duration = remainingEndTime - (i == 0 ? 0.0 : tp.TimeSeconds);
+                remainingEndTime = tp.TimeSeconds;
+                AddValidBpmDuration(durations, tp.Bpm, duration);
             }
 
-            if (lastTime > 0)
+            if (remainingEndTime > 0)
             {
-                double initBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
-                if (initBpm > 10.0 && !double.IsNaN(initBpm) && !double.IsInfinity(initBpm))
-                {
-                    if (durations.ContainsKey(initBpm))
-                        durations[initBpm] += lastTime;
-                    else
-                        durations[initBpm] = lastTime;
-                }
+                double initBpm = Header.InitialBpm > 0 ? Header.InitialBpm : 140.0;
+                AddValidBpmDuration(durations, initBpm, remainingEndTime);
             }
 
-            if (durations.Count == 0)
-            {
-                double initBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
-                _cachedCommonBpm = (initBpm > 10.0 && !double.IsNaN(initBpm) && !double.IsInfinity(initBpm)) ? initBpm : 140.0;
-                return _cachedCommonBpm.Value;
-            }
+            return durations;
+        }
 
+        private static void AddValidBpmDuration(Dictionary<double, double> durations, double rawBpm, double duration)
+        {
+            double bpm = SanitizeBpm(rawBpm);
+            if (!IsValidCommonBpm(bpm)) return;
+
+            durations[bpm] = durations.TryGetValue(bpm, out double existing)
+                ? existing + duration
+                : duration;
+        }
+
+        private double FindLongestDurationBpm(Dictionary<double, double> durations)
+        {
             double maxDuration = 0.0;
             double commonBpm = SanitizeBpm(Header.InitialBpm > 0 ? Header.InitialBpm : 140.0);
-
-            foreach (var kvp in durations)
+            foreach (var kvp in durations.Where(kvp => kvp.Value > maxDuration))
             {
-                if (kvp.Value > maxDuration)
-                {
-                    maxDuration = kvp.Value;
-                    commonBpm = kvp.Key;
-                }
+                maxDuration = kvp.Value;
+                commonBpm = kvp.Key;
             }
-
-            if (commonBpm <= 10.0 || double.IsNaN(commonBpm) || double.IsInfinity(commonBpm))
-                commonBpm = 140.0;
-
-            _cachedCommonBpm = commonBpm;
-            return _cachedCommonBpm.Value;
+            return commonBpm;
         }
 
         public double TickToSeconds(double tick)
@@ -352,112 +322,134 @@ namespace O2Play
 
     public static class BmsParser
     {
+        private const long MaxBmsFileBytes = 64L * 1024 * 1024;
+
         public static BmsChart Parse(string filePath)
         {
-            var chart = new BmsChart();
-            chart.FilePath = filePath;
             if (!File.Exists(filePath))
                 throw new FileNotFoundException($"BMS file not found: {filePath}");
 
-            byte[] fileBytes = File.ReadAllBytes(filePath);
-            string[] lines;
-            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+            var fi = new FileInfo(filePath);
+            if (fi.Length > MaxBmsFileBytes)
+                throw new InvalidDataException("BMS file exceeds maximum allowed size.");
 
-            // Check for UTF-8 BOM
-            if (fileBytes.Length >= 3 && fileBytes[0] == 0xEF && fileBytes[1] == 0xBB && fileBytes[2] == 0xBF)
-            {
-                lines = File.ReadAllLines(filePath, System.Text.Encoding.UTF8);
-            }
-            else
-            {
-                // Check if file is valid UTF-8 with non-ASCII content
-                bool isValidUtf8 = false;
-                string? utf8Text = null;
-                try
-                {
-                    var utf8Strict = new System.Text.UTF8Encoding(false, true);
-                    utf8Text = utf8Strict.GetString(fileBytes);
-                    bool hasMultiByte = false;
-                    for (int i = 0; i < fileBytes.Length; i++)
-                    {
-                        if (fileBytes[i] >= 0x80) { hasMultiByte = true; break; }
-                    }
-                    if (hasMultiByte) isValidUtf8 = true;
-                }
-                catch
-                {
-                    isValidUtf8 = false;
-                }
-
-                if (isValidUtf8 && utf8Text != null)
-                {
-                    lines = utf8Text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
-                }
-                else
-                {
-                    // Fall back to Shift-JIS (cp932)
-                    try
-                    {
-                        lines = File.ReadAllLines(filePath, System.Text.Encoding.GetEncoding(932));
-                    }
-                    catch
-                    {
-                        lines = File.ReadAllLines(filePath);
-                    }
-                }
-            }
-
+            var chart = new BmsChart { FilePath = filePath };
+            string[] lines = ReadBmsLines(filePath);
             var rawBpmEvents = new List<(int measure, double position, double bpm)>();
 
             foreach (var line in lines)
             {
-                string trimmed = line.Trim();
-                if (string.IsNullOrEmpty(trimmed) || !trimmed.StartsWith("#") || trimmed.Length < 6)
-                    continue;
-
-                // Check if this is a Channel Command: #MMMCC:data or #MMMCC data where MMM is 3 digits
-                if (char.IsDigit(trimmed[1]) && char.IsDigit(trimmed[2]) && char.IsDigit(trimmed[3]))
-                {
-                    string command = trimmed.Substring(1, 5).ToUpper();
-                    string data = trimmed.Substring(6).TrimStart(':', ' ', '\t').Trim();
-                    ParseChannelCommand(chart, rawBpmEvents, command, data);
-                }
-                else
-                {
-                    // Header command (e.g. #TITLE Song Name or #WAV01 kick.wav)
-                    int sep = trimmed.IndexOfAny(new[] { ' ', ':', '\t' });
-                    if (sep != -1)
-                    {
-                        string command = trimmed.Substring(1, sep - 1).ToUpper();
-                        string value = trimmed.Substring(sep + 1).Trim();
-                        ParseHeaderCommand(chart.Header, command, value);
-                    }
-                }
+                ParseBmsLine(chart, rawBpmEvents, line);
             }
 
             CalculateTimings(chart, rawBpmEvents);
             return chart;
         }
 
-        public static void CalculateTimings(BmsChart chart, List<(int measure, double position, double bpm)>? rawBpmEvents = null)
+        private static string[] ReadBmsLines(string filePath)
         {
-            int maxMeasure = 0;
-            foreach (var note in chart.Notes)
+            byte[] fileBytes = File.ReadAllBytes(filePath);
+            System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+
+            if (fileBytes.Length >= 3 && fileBytes[0] == 0xEF && fileBytes[1] == 0xBB && fileBytes[2] == 0xBF)
             {
-                if (note.Measure > maxMeasure) maxMeasure = note.Measure;
-            }
-            foreach (var mIdx in chart.MeasureFactors.Keys)
-            {
-                if (mIdx > maxMeasure) maxMeasure = mIdx;
-            }
-            if (rawBpmEvents != null)
-            {
-                foreach (var b in rawBpmEvents)
-                {
-                    if (b.measure > maxMeasure) maxMeasure = b.measure;
-                }
+                return File.ReadAllLines(filePath, System.Text.Encoding.UTF8);
             }
 
+            if (TryDecodeMultiByteUtf8(fileBytes, out string utf8Text))
+            {
+                return utf8Text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.None);
+            }
+
+            try
+            {
+                return File.ReadAllLines(filePath, System.Text.Encoding.GetEncoding(932));
+            }
+            catch (Exception)
+            {
+                return File.ReadAllLines(filePath);
+            }
+        }
+
+        private static bool TryDecodeMultiByteUtf8(byte[] fileBytes, out string utf8Text)
+        {
+            utf8Text = string.Empty;
+            try
+            {
+                var utf8Strict = new System.Text.UTF8Encoding(false, true);
+                utf8Text = utf8Strict.GetString(fileBytes);
+                return fileBytes.Any(b => b >= 0x80);
+            }
+            catch (Exception)
+            {
+                utf8Text = string.Empty;
+                return false;
+            }
+        }
+
+        private static void ParseBmsLine(
+            BmsChart chart,
+            List<(int measure, double position, double bpm)> rawBpmEvents,
+            string line)
+        {
+            string trimmed = line.Trim();
+            if (string.IsNullOrEmpty(trimmed) || !trimmed.StartsWith('#') || trimmed.Length < 6)
+                return;
+
+            // Check if this is a Channel Command: #MMMCC:data or #MMMCC data where MMM is 3 digits
+            if (char.IsDigit(trimmed[1]) && char.IsDigit(trimmed[2]) && char.IsDigit(trimmed[3]))
+            {
+                string command = trimmed.Substring(1, 5).ToUpper();
+                string data = trimmed.Substring(6).TrimStart(':', ' ', '\t').Trim();
+                ParseChannelCommand(chart, rawBpmEvents, command, data);
+                return;
+            }
+
+            // Header command (e.g. #TITLE Song Name or #WAV01 kick.wav)
+            int sep = trimmed.IndexOfAny(new[] { ' ', ':', '\t' });
+            if (sep != -1)
+            {
+                string command = trimmed.Substring(1, sep - 1).ToUpper();
+                string value = trimmed.Substring(sep + 1).Trim();
+                ParseHeaderCommand(chart.Header, command, value);
+            }
+        }
+
+        public static void CalculateTimings(BmsChart chart, List<(int measure, double position, double bpm)>? rawBpmEvents = null)
+        {
+            int maxMeasure = FindMaxMeasure(chart, rawBpmEvents);
+            BuildMeasuresAndNoteTicks(chart, maxMeasure);
+            BuildBpmTimeline(chart, rawBpmEvents);
+
+            foreach (var m in chart.Measures)
+            {
+                m.StartTimeSeconds = chart.TickToSeconds(m.StartTick);
+                m.DurationSeconds = chart.TickToSeconds(m.EndTick) - m.StartTimeSeconds;
+            }
+
+            foreach (var note in chart.Notes)
+            {
+                note.TimeSeconds = chart.TickToSeconds(note.Tick);
+            }
+
+            chart.Notes.Sort((a, b) => a.Tick.CompareTo(b.Tick));
+            AssignNoteLanes(chart);
+            PairLongNotes(chart);
+        }
+
+        private static int FindMaxMeasure(BmsChart chart, List<(int measure, double position, double bpm)>? rawBpmEvents)
+        {
+            int maxMeasure = chart.Notes.Select(note => note.Measure).DefaultIfEmpty(0).Max();
+            maxMeasure = Math.Max(maxMeasure, chart.MeasureFactors.Keys.DefaultIfEmpty(0).Max());
+            if (rawBpmEvents != null)
+            {
+                maxMeasure = Math.Max(maxMeasure, rawBpmEvents.Select(b => b.measure).DefaultIfEmpty(0).Max());
+            }
+            return maxMeasure;
+        }
+
+        private static void BuildMeasuresAndNoteTicks(BmsChart chart, int maxMeasure)
+        {
             // 192 ticks per standard 4/4 measure
             chart.Measures.Clear();
             double curTick = 0.0;
@@ -483,39 +475,36 @@ namespace O2Play
                 var m = chart.Measures[mIdx];
                 note.Tick = m.StartTick + (note.Position * m.Ticks);
             }
+        }
 
+        private static void BuildBpmTimeline(BmsChart chart, List<(int measure, double position, double bpm)>? rawBpmEvents)
+        {
             chart.BpmChanges.Clear();
             double initBpm = chart.Header.InitialBpm > 0 ? chart.Header.InitialBpm : 130.0;
             chart.Header.InitialBpm = initBpm;
 
-            var allBpmEvents = new List<BmsBpmChange>();
-            allBpmEvents.Add(new BmsBpmChange { Tick = 0.0, Bpm = initBpm });
-
+            var allBpmEvents = new List<BmsBpmChange> { new BmsBpmChange { Tick = 0.0, Bpm = initBpm } };
             if (rawBpmEvents != null)
             {
-                foreach (var ev in rawBpmEvents)
+                foreach (var ev in rawBpmEvents.Where(ev => ev.bpm > 0))
                 {
                     int mIdx = Math.Clamp(ev.measure, 0, chart.Measures.Count - 1);
                     var m = chart.Measures[mIdx];
                     double tick = m.StartTick + (ev.position * m.Ticks);
-                    if (ev.bpm > 0)
-                    {
-                        allBpmEvents.Add(new BmsBpmChange { Tick = tick, Bpm = ev.bpm });
-                    }
+                    allBpmEvents.Add(new BmsBpmChange { Tick = tick, Bpm = ev.bpm });
                 }
             }
 
             allBpmEvents.Sort((a, b) => a.Tick.CompareTo(b.Tick));
-
-            for (int i = 0; i < allBpmEvents.Count; i++)
+            foreach (var bpmEv in allBpmEvents)
             {
-                if (chart.BpmChanges.Count == 0 || Math.Abs(allBpmEvents[i].Tick - chart.BpmChanges[^1].Tick) > 0.001)
+                if (chart.BpmChanges.Count == 0 || Math.Abs(bpmEv.Tick - chart.BpmChanges[^1].Tick) > 0.001)
                 {
-                    chart.BpmChanges.Add(allBpmEvents[i]);
+                    chart.BpmChanges.Add(bpmEv);
                 }
                 else
                 {
-                    chart.BpmChanges[^1].Bpm = allBpmEvents[i].Bpm;
+                    chart.BpmChanges[^1].Bpm = bpmEv.Bpm;
                 }
             }
 
@@ -526,28 +515,19 @@ namespace O2Play
                 double segTicksPerSec = (chart.BpmChanges[i - 1].Bpm * 48.0) / 60.0;
                 chart.BpmChanges[i].TimeSeconds = chart.BpmChanges[i - 1].TimeSeconds + (deltaTicks / segTicksPerSec);
             }
+        }
 
-            foreach (var m in chart.Measures)
-            {
-                m.StartTimeSeconds = chart.TickToSeconds(m.StartTick);
-                m.DurationSeconds = chart.TickToSeconds(m.EndTick) - m.StartTimeSeconds;
-            }
+        private static bool IsPlayableNoteChannel(int channel)
+        {
+            return (channel >= 11 && channel <= 19) || (channel >= 51 && channel <= 59);
+        }
 
-            foreach (var note in chart.Notes)
-            {
-                note.TimeSeconds = chart.TickToSeconds(note.Tick);
-            }
-
-            chart.Notes.Sort((a, b) => a.Tick.CompareTo(b.Tick));
-
+        private static void AssignNoteLanes(BmsChart chart)
+        {
             var presentChannels = new HashSet<int>();
-            foreach (var n in chart.Notes)
+            foreach (var n in chart.Notes.Where(n => IsPlayableNoteChannel(n.Channel)))
             {
-                if ((n.Channel >= 11 && n.Channel <= 19) || (n.Channel >= 51 && n.Channel <= 59))
-                {
-                    int baseChan = n.Channel >= 50 ? n.Channel - 40 : n.Channel;
-                    presentChannels.Add(baseChan);
-                }
+                presentChannels.Add(n.Channel >= 50 ? n.Channel - 40 : n.Channel);
             }
 
             bool hasCh19 = presentChannels.Contains(19);
@@ -555,15 +535,14 @@ namespace O2Play
             bool hasCh17 = presentChannels.Contains(17);
             bool hasCh16 = presentChannels.Contains(16);
 
-            foreach (var n in chart.Notes)
+            foreach (var n in chart.Notes.Where(n => n.Channel > 0))
             {
-                if (n.Channel > 0)
-                {
-                    n.Lane = ResolveLane(n.Channel, hasCh19, hasCh18, hasCh17, hasCh16);
-                }
+                n.Lane = ResolveLane(n.Channel, hasCh19, hasCh18, hasCh17, hasCh16);
             }
+        }
 
-            // Pair Long Notes
+        private static void PairLongNotes(BmsChart chart)
+        {
             // Pattern A: Channels 51..59 pairing
             for (int lane = 1; lane <= 7; lane++)
             {
@@ -580,24 +559,22 @@ namespace O2Play
             }
 
             // Pattern B: #LNOBJ xx pairing on normal note channels
-            if (chart.Header.LnObj > 0)
+            if (chart.Header.LnObj <= 0) return;
+
+            for (int lane = 1; lane <= 7; lane++)
             {
-                for (int lane = 1; lane <= 7; lane++)
+                var laneNotes = chart.Notes.FindAll(n => n.Lane == lane && !IsLongChannel(n.Channel));
+                laneNotes.Sort((a, b) => a.Tick.CompareTo(b.Tick));
+                for (int i = 1; i < laneNotes.Count; i++)
                 {
-                    var laneNotes = chart.Notes.FindAll(n => n.Lane == lane && !IsLongChannel(n.Channel));
-                    laneNotes.Sort((a, b) => a.Tick.CompareTo(b.Tick));
-                    for (int i = 0; i < laneNotes.Count; i++)
+                    if (laneNotes[i].Value != chart.Header.LnObj) continue;
+
+                    var prev = laneNotes[i - 1];
+                    if (!prev.IsLongNote && !prev.IsHit)
                     {
-                        if (laneNotes[i].Value == chart.Header.LnObj && i > 0)
-                        {
-                            var prev = laneNotes[i - 1];
-                            if (!prev.IsLongNote && !prev.IsHit)
-                            {
-                                prev.DurationTicks = Math.Max(1.0, laneNotes[i].Tick - prev.Tick);
-                                prev.DurationSeconds = Math.Max(0.05, laneNotes[i].TimeSeconds - prev.TimeSeconds);
-                                laneNotes[i].IsHit = true;
-                            }
-                        }
+                        prev.DurationTicks = Math.Max(1.0, laneNotes[i].Tick - prev.Tick);
+                        prev.DurationSeconds = Math.Max(0.05, laneNotes[i].TimeSeconds - prev.TimeSeconds);
+                        laneNotes[i].IsHit = true;
                     }
                 }
             }
@@ -613,83 +590,98 @@ namespace O2Play
             if (channel == 1) return 0; // Channel 01: BGM
 
             // Normalize long note channel 51..59 to 11..19
-            int baseChan = (channel >= 51 && channel <= 59) ? channel - 40 : channel;
+            int baseChan = IsLongChannel(channel) ? channel - 40 : channel;
 
-            if (hasCh16)
-            {
-                // Map BMS channels 16, 11-15, 18/19 to O2Jam 7-key lanes 1..7.
-                if (baseChan == 16) return 1;
-                if (baseChan == 11) return 2;
-                if (baseChan == 12) return 3;
-                if (baseChan == 13) return 4;
-                if (baseChan == 14) return 5;
-                if (baseChan == 15) return 6;
-                if (baseChan == 18 || baseChan == 19) return 7;
-            }
-            else if (hasCh19 && hasCh18)
-            {
-                // Standard Beatmania IIDX 7-key (no scratch channel): 11..15 -> 1..5, 18 -> 6, 19 -> 7
-                if (baseChan == 11) return 1;
-                if (baseChan == 12) return 2;
-                if (baseChan == 13) return 3;
-                if (baseChan == 14) return 4;
-                if (baseChan == 15) return 5;
-                if (baseChan == 18) return 6;
-                if (baseChan == 19) return 7;
-            }
-            else if (hasCh17)
-            {
-                // 11..17 -> Lanes 1..7 (Sequential style)
-                if (baseChan >= 11 && baseChan <= 17) return baseChan - 10;
-            }
-            else
-            {
-                // 5-Key BMS: 11..15 -> Lanes 1..5
-                if (baseChan >= 11 && baseChan <= 15) return baseChan - 10;
-                if (baseChan == 16) return 1; // Scratch
-            }
+            if (hasCh16) return Resolve7KeyWithScratchLane(baseChan);
+            if (hasCh19 && hasCh18) return ResolveIidx7KeyLane(baseChan);
+            if (hasCh17) return (baseChan >= 11 && baseChan <= 17) ? baseChan - 10 : 0;
 
-            return 0;
+            // 5-Key BMS: 11..15 -> Lanes 1..5, 16 -> Scratch
+            if (baseChan >= 11 && baseChan <= 15) return baseChan - 10;
+            return baseChan == 16 ? 1 : 0;
+        }
+
+        private static int Resolve7KeyWithScratchLane(int baseChan)
+        {
+            return baseChan switch
+            {
+                16 => 1,
+                11 => 2,
+                12 => 3,
+                13 => 4,
+                14 => 5,
+                15 => 6,
+                18 or 19 => 7,
+                _ => 0
+            };
+        }
+
+        private static int ResolveIidx7KeyLane(int baseChan)
+        {
+            return baseChan switch
+            {
+                11 => 1,
+                12 => 2,
+                13 => 3,
+                14 => 4,
+                15 => 5,
+                18 => 6,
+                19 => 7,
+                _ => 0
+            };
         }
 
         private static void ParseHeaderCommand(BmsHeader header, string command, string value)
         {
-            if (command == "TITLE") header.Title = value;
-            else if (command == "ARTIST") header.Artist = value;
-            else if (command == "SUBARTIST" || command == "NOTER") header.Noter = value;
-            else if (command == "GENRE") header.Genre = value;
-            else if (command == "BPM" && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double bpm)) header.InitialBpm = bpm;
-            else if (command == "PLAYLEVEL" && int.TryParse(value, out int pl)) header.PlayLevel = pl;
-            else if (command == "LNOBJ")
+            switch (command)
             {
-                header.LnObj = Base36Decode(value.Trim());
+                case "TITLE":
+                    header.Title = value;
+                    return;
+                case "ARTIST":
+                    header.Artist = value;
+                    return;
+                case "SUBARTIST":
+                case "NOTER":
+                    header.Noter = value;
+                    return;
+                case "GENRE":
+                    header.Genre = value;
+                    return;
+                case "BPM":
+                    if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double bpm))
+                        header.InitialBpm = bpm;
+                    return;
+                case "PLAYLEVEL":
+                    if (int.TryParse(value, out int pl))
+                        header.PlayLevel = pl;
+                    return;
+                case "LNOBJ":
+                    header.LnObj = Base36Decode(value.Trim());
+                    return;
+                default:
+                    ParseIndexedHeaderCommand(header, command, value);
+                    return;
             }
-            else if (command.StartsWith("WAV"))
+        }
+
+        private static void ParseIndexedHeaderCommand(BmsHeader header, string command, string value)
+        {
+            if (command.StartsWith("WAV"))
             {
-                string idStr = command.Substring(3);
-                int id = Base36Decode(idStr);
-                header.Wavs[id] = value;
+                header.Wavs[Base36Decode(command.Substring(3))] = value;
             }
-            else if (command.StartsWith("BPM") && command.Length >= 4) // #BPMxx
+            else if (command.StartsWith("BPM") && command.Length >= 4 && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double bpmChange))
             {
-                string idStr = command.Substring(3);
-                if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double bpmChange))
-                {
-                    int id = Base36Decode(idStr);
-                    header.Bpms[id] = bpmChange;
-                }
+                header.Bpms[Base36Decode(command.Substring(3))] = bpmChange;
             }
         }
 
         private static void ParseChannelCommand(BmsChart chart, List<(int measure, double position, double bpm)> rawBpmEvents, string command, string data)
         {
             if (command.Length != 5) return;
-
-            string measureStr = command.Substring(0, 3);
-            string channelStr = command.Substring(3, 2);
-
-            if (!int.TryParse(measureStr, out int measure)) return;
-            if (!int.TryParse(channelStr, out int channel)) return;
+            if (!int.TryParse(command.Substring(0, 3), out int measure)) return;
+            if (!int.TryParse(command.Substring(3, 2), out int channel)) return;
 
             // Channel 02: Measure length multiplier (floating point number)
             if (channel == 2)
@@ -702,59 +694,65 @@ namespace O2Play
             }
 
             data = data.Replace(" ", "").Replace("\t", "");
-
             int len = data.Length / 2;
             if (len == 0) return;
 
-            // Channel 03: Hexadecimal BPM change
             if (channel == 3)
             {
-                for (int i = 0; i < len; i++)
-                {
-                    string valStr = data.Substring(i * 2, 2);
-                    if (valStr == "00") continue;
-                    try
-                    {
-                        int bpmVal = Convert.ToInt32(valStr, 16);
-                        if (bpmVal > 0)
-                        {
-                            rawBpmEvents.Add((measure, (double)i / len, bpmVal));
-                        }
-                    }
-                    catch { }
-                }
-                return;
+                ParseHexBpmChannel(rawBpmEvents, measure, data, len);
             }
-
-            // Channel 08: Extended BPM change (references #BPMxx table)
-            if (channel == 8)
+            else if (channel == 8)
             {
-                for (int i = 0; i < len; i++)
-                {
-                    string valStr = data.Substring(i * 2, 2);
-                    if (valStr == "00") continue;
-                    int bpmId = Base36Decode(valStr);
-                    if (chart.Header.Bpms.TryGetValue(bpmId, out double extBpm))
-                    {
-                        rawBpmEvents.Add((measure, (double)i / len, extBpm));
-                    }
-                }
-                return;
+                ParseExtendedBpmChannel(chart, rawBpmEvents, measure, data, len);
             }
+            else
+            {
+                ParseNoteChannel(chart, measure, channel, data, len);
+            }
+        }
 
-            // Standard Note Channels (01: BGM, 11..19: Playable keys, 51..59: Long notes)
+        private static void ParseHexBpmChannel(List<(int measure, double position, double bpm)> rawBpmEvents, int measure, string data, int len)
+        {
             for (int i = 0; i < len; i++)
             {
                 string valStr = data.Substring(i * 2, 2);
                 if (valStr == "00") continue;
 
-                int value = Base36Decode(valStr);
+                if (int.TryParse(valStr, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int bpmVal) && bpmVal > 0)
+                {
+                    rawBpmEvents.Add((measure, (double)i / len, bpmVal));
+                }
+            }
+        }
+
+        private static void ParseExtendedBpmChannel(BmsChart chart, List<(int measure, double position, double bpm)> rawBpmEvents, int measure, string data, int len)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                string valStr = data.Substring(i * 2, 2);
+                if (valStr == "00") continue;
+
+                int bpmId = Base36Decode(valStr);
+                if (chart.Header.Bpms.TryGetValue(bpmId, out double extBpm))
+                {
+                    rawBpmEvents.Add((measure, (double)i / len, extBpm));
+                }
+            }
+        }
+
+        private static void ParseNoteChannel(BmsChart chart, int measure, int channel, string data, int len)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                string valStr = data.Substring(i * 2, 2);
+                if (valStr == "00") continue;
+
                 chart.Notes.Add(new BmsNote
                 {
                     Measure = measure,
                     Channel = channel,
                     Position = (double)i / len,
-                    Value = value
+                    Value = Base36Decode(valStr)
                 });
             }
         }

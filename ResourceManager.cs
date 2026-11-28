@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using Raylib_cs;
@@ -8,11 +9,10 @@ using Color = Raylib_cs.Color;
 
 namespace O2Play
 {
-    public class ResourceManager : IDisposable
+    public sealed class ResourceManager : IDisposable
     {
-        public static readonly Dictionary<string, string> Resource = new(StringComparer.OrdinalIgnoreCase)
+        private static readonly Dictionary<string, string> Resource = new(StringComparer.OrdinalIgnoreCase)
         {
-            ["app_icon.ico"] = "app_icon.ico",
             ["combo_number.bmp"] = "combo_number.bmp",
             ["hiteffect.bmp"] = "hiteffect.bmp",
             ["judgement.bmp"] = "judgement.bmp",
@@ -51,53 +51,19 @@ namespace O2Play
             TexTargetBar = LoadTexture("targebar_measure.bmp", false);
         }
 
-        public unsafe Texture2D LoadTexture(string resourceName, bool useColorKey = true)
+        public Texture2D LoadTexture(string resourceName, bool useColorKey = true)
         {
-            string fileName = Path.GetFileName(resourceName.Replace("O2Play.Assets.", ""));
-            string targetFile = Resource.TryGetValue(fileName, out var mapped)
-                ? mapped
-                : (Resource.TryGetValue(fileName + ".bmp", out var mappedWithExt) ? mappedWithExt : fileName);
-
+            string targetFile = ResolveTargetAssetFile(resourceName);
             string cacheKey = $"{targetFile}_{useColorKey}";
             if (_textures.TryGetValue(cacheKey, out var cachedTex))
             {
                 return cachedTex;
             }
 
-            var assembly = Assembly.GetExecutingAssembly();
-            Stream? stream = assembly.GetManifestResourceStream("O2Play.Assets." + targetFile);
-
+            Stream? stream = OpenAssetStream(targetFile);
             if (stream == null)
             {
-                string[] assetDirs =
-                {
-                    Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets"),
-                    Path.Combine(Directory.GetCurrentDirectory(), "Assets")
-                };
-
-                foreach (var dir in assetDirs)
-                {
-                    string diskPath = Path.Combine(dir, targetFile);
-                    if (File.Exists(diskPath))
-                    {
-                        try
-                        {
-                            stream = File.OpenRead(diskPath);
-                            break;
-                        }
-                        catch { }
-                    }
-                }
-            }
-
-            if (stream == null)
-            {
-                Logger.Warn($"[Assets] Could not find asset: {resourceName}");
-                var fallbackImage = Raylib.GenImageColor(1, 1, Color.White);
-                var fallbackTexture = Raylib.LoadTextureFromImage(fallbackImage);
-                Raylib.UnloadImage(fallbackImage);
-                _textures[cacheKey] = fallbackTexture;
-                return fallbackTexture;
+                return CreateAndCacheFallbackTexture(cacheKey, $"[Assets] Could not find asset: {resourceName}");
             }
 
             using (stream)
@@ -105,55 +71,19 @@ namespace O2Play
             {
                 stream.CopyTo(memoryStream);
                 byte[] fileBytes = memoryStream.ToArray();
+                string extension = NormalizeImageExtension(Path.GetExtension(targetFile));
 
-                string extension = Path.GetExtension(targetFile);
-                if (string.IsNullOrEmpty(extension)) extension = ".bmp";
-                byte[] extensionBytes = Encoding.ASCII.GetBytes(extension + "\0");
-
-                Raylib_cs.Image image;
-                fixed (byte* pExtension = extensionBytes)
-                fixed (byte* pBytes = fileBytes)
+                Raylib_cs.Image image = Raylib.LoadImageFromMemory(extension, fileBytes);
+                if (!IsValidLoadedImage(image))
                 {
-                    image = Raylib.LoadImageFromMemory((sbyte*)pExtension, pBytes, fileBytes.Length);
-                }
-
-                if (image.Data == null || image.Width <= 0 || image.Height <= 0)
-                {
-                    Logger.Warn($"[Assets] Failed to decode image from memory: {resourceName}");
-                    var fallbackImage = Raylib.GenImageColor(1, 1, Color.White);
-                    var fallbackTexture = Raylib.LoadTextureFromImage(fallbackImage);
-                    Raylib.UnloadImage(fallbackImage);
-                    _textures[cacheKey] = fallbackTexture;
-                    return fallbackTexture;
+                    if (Raylib.IsImageValid(image)) Raylib.UnloadImage(image);
+                    return CreateAndCacheFallbackTexture(cacheKey, $"[Assets] Invalid or oversized image: {resourceName}");
                 }
 
                 if (useColorKey)
                 {
                     Raylib.ImageFormat(ref image, PixelFormat.UncompressedR8G8B8A8);
-                    Color* pixels = (Color*)image.Data;
-                    if (pixels != null)
-                    {
-                        int pixelCount = image.Width * image.Height;
-
-                        for (int i = 0; i < pixelCount; i++)
-                        {
-                            Color pixel = pixels[i];
-
-                            // O2Jam sprite sheets use pure black, chroma-green, or magenta for transparency.
-                            if (pixel.R == 0 && pixel.G == 0 && pixel.B == 0)
-                            {
-                                pixels[i] = Color.Blank;
-                            }
-                            else if (pixel.G > 200 && pixel.R < 50 && pixel.B < 50)
-                            {
-                                pixels[i] = Color.Blank;
-                            }
-                            else if (pixel.R == 255 && pixel.G == 0 && pixel.B == 255)
-                            {
-                                pixels[i] = Color.Blank;
-                            }
-                        }
-                    }
+                    ApplyColorKeyTransparency(ref image);
                 }
 
                 var texture = Raylib.LoadTextureFromImage(image);
@@ -164,14 +94,100 @@ namespace O2Play
             }
         }
 
+        private static string ResolveTargetAssetFile(string resourceName)
+        {
+            string fileName = Path.GetFileName(resourceName.Replace("O2Play.Assets.", ""));
+            if (Resource.TryGetValue(fileName, out var mapped))
+            {
+                return mapped;
+            }
+            if (Resource.TryGetValue(fileName + ".bmp", out var mappedWithExt))
+            {
+                return mappedWithExt;
+            }
+            return fileName;
+        }
+
+        private static Stream? OpenAssetStream(string targetFile)
+        {
+            var assembly = Assembly.GetExecutingAssembly();
+            Stream? stream = assembly.GetManifestResourceStream("O2Play.Assets." + targetFile);
+            if (stream != null || string.IsNullOrWhiteSpace(targetFile) || targetFile.IndexOf('\0') >= 0 || targetFile.IndexOf(':') >= 0)
+            {
+                return stream;
+            }
+
+            string assetsRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "Assets"));
+            string assetsRootWithSep = Path.EndsInDirectorySeparator(assetsRoot) ? assetsRoot : assetsRoot + Path.DirectorySeparatorChar;
+            try
+            {
+                string diskPath = Path.GetFullPath(Path.Combine(assetsRoot, targetFile));
+                if (diskPath.StartsWith(assetsRootWithSep, StringComparison.OrdinalIgnoreCase) && File.Exists(diskPath))
+                {
+                    return File.OpenRead(diskPath);
+                }
+            }
+            catch (Exception)
+            {
+                // Ignore malformed paths or inaccessible disk assets; caller falls back cleanly.
+            }
+
+            return null;
+        }
+
+        private static string NormalizeImageExtension(string extension)
+        {
+            if (string.IsNullOrEmpty(extension)) return ".bmp";
+            string normalized = extension.StartsWith('.') ? extension : "." + extension;
+            return normalized.ToLowerInvariant();
+        }
+
+        private static bool IsValidLoadedImage(Raylib_cs.Image image)
+        {
+            return Raylib.IsImageValid(image) &&
+                   image.Width > 0 &&
+                   image.Height > 0 &&
+                   image.Width <= 16384 &&
+                   image.Height <= 16384 &&
+                   (long)image.Width * image.Height <= 67_108_864L;
+        }
+
+        private Texture2D CreateAndCacheFallbackTexture(string cacheKey, string warningMessage)
+        {
+            Logger.Warn(warningMessage);
+            var fallbackImage = Raylib.GenImageColor(1, 1, Color.White);
+            var fallbackTexture = Raylib.LoadTextureFromImage(fallbackImage);
+            Raylib.UnloadImage(fallbackImage);
+            _textures[cacheKey] = fallbackTexture;
+            return fallbackTexture;
+        }
+
+        public static void ApplyColorKeyTransparency(ref Raylib_cs.Image image)
+        {
+            if (image.Format != PixelFormat.UncompressedR8G8B8A8) return;
+
+            for (int y = 0; y < image.Height; y++)
+            {
+                for (int x = 0; x < image.Width; x++)
+                {
+                    Color pixel = Raylib.GetImageColor(image, x, y);
+
+                    // O2Jam sprite sheets use pure black, chroma-green, or magenta for transparency.
+                    if ((pixel.R == 0 && pixel.G == 0 && pixel.B == 0) ||
+                        (pixel.G > 200 && pixel.R < 50 && pixel.B < 50) ||
+                        (pixel.R == 255 && pixel.G == 0 && pixel.B == 255))
+                    {
+                        Raylib.ImageDrawPixel(ref image, x, y, Color.Blank);
+                    }
+                }
+            }
+        }
+
         public void Dispose()
         {
-            foreach (var kvp in _textures)
+            foreach (var texture in _textures.Values.Where(t => t.Id > 0))
             {
-                if (kvp.Value.Id > 0)
-                {
-                    Raylib.UnloadTexture(kvp.Value);
-                }
+                Raylib.UnloadTexture(texture);
             }
             _textures.Clear();
         }

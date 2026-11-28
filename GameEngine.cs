@@ -100,6 +100,8 @@ namespace O2Play
         public double ComboTimer => Animation.ComboTimer;
         public float ComboY => Animation.ComboY;
 
+        public int GetBpmAnimationIndex(int maxFrames) => Animation.GetBpmAnimationIndex(Chart, CurrentTime, maxFrames);
+
         public bool IsDraggingProgress => InputMgr.IsDraggingProgress;
         public float DragFrac => InputMgr.DragFrac;
 
@@ -217,8 +219,8 @@ namespace O2Play
             Animation.Update(dt, Combo);
 
             // Background keysounds (Lane 0) play automatically for backing audio
-            JudgeMgr.ProcessBackgroundNotes(Chart, CurrentTime, AudioMgr, IsPlaying);
-            JudgeMgr.ProcessAutoplay(Chart, CurrentTime, ScoreMgr, Animation, AudioMgr);
+            JudgeManager.ProcessBackgroundNotes(Chart, CurrentTime, AudioMgr, IsPlaying);
+            JudgeManager.ProcessAutoplay(Chart, CurrentTime, ScoreMgr, Animation, AudioMgr);
         }
 
         public void SeekToFrac(float frac)

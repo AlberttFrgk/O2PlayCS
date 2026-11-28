@@ -10,8 +10,9 @@ using Color = Raylib_cs.Color;
 
 namespace O2Play
 {
-    public class SidebarRenderer : IDisposable
+    public sealed class SidebarRenderer : IDisposable
     {
+        private const string UiFontFamily = "Arial";
         private Texture2D? _texHeader;
         private Texture2D? _texGenre;
         private Texture2D? _texArtist;
@@ -66,6 +67,19 @@ namespace O2Play
 
         public void Draw(GameEngine engine)
         {
+            DrawPanelFrame();
+            DrawMetadataBoxes(engine);
+
+            DrawProgressBar(202, 392, 187, 19, engine);
+            DrawLowerPanel(202, 424, 187, 171, engine);
+
+            Vector2 mouse = Raylib.GetMousePosition();
+            DrawDifficultyHoverHighlight(engine, mouse);
+            DrawSidebarTooltips(engine, mouse);
+        }
+
+        private static void DrawPanelFrame()
+        {
             Color panelBg = new Color(0, 96, 128, 255);
             Raylib.DrawRectangle(200, 0, 191, 600, panelBg);
 
@@ -75,7 +89,10 @@ namespace O2Play
             Raylib.DrawRectangle(202, 0, 189, 1, new Color(0, 128, 168, 255));
             Raylib.DrawRectangle(390, 0, 1, 600, new Color(0, 48, 64, 255));
             Raylib.DrawRectangle(202, 599, 189, 1, new Color(0, 48, 64, 255));
+        }
 
+        private void DrawMetadataBoxes(GameEngine engine)
+        {
             string title = !string.IsNullOrEmpty(engine.Chart.Header.Title) ? engine.Chart.Header.Title : "Load Chart File";
             UpdateHeaderTexture(title);
             if (_texHeader.HasValue)
@@ -83,72 +100,76 @@ namespace O2Play
 
             double currentBpm = engine.Chart.Notes.Count == 0 ? 0.0 : engine.Chart.GetBpmAt(engine.CurrentTime);
             int currentMeasure = engine.TotalDuration <= 0 ? 0 : engine.Chart.SecondsToMeasure(engine.CurrentTime);
-            TimeSpan timeSpan = TimeSpan.FromSeconds(engine.TotalDuration <= 0 ? 0 : engine.CurrentTime);
-            string timeStr = timeSpan.ToString(@"mm\:ss");
+            double safeSeconds = (engine.TotalDuration <= 0 || !double.IsFinite(engine.CurrentTime))
+                ? 0.0
+                : Math.Clamp(engine.CurrentTime, 0.0, 359999.0);
+            string timeStr = TimeSpan.FromSeconds(safeSeconds).ToString(@"mm\:ss");
 
-            UpdateBoxTexture(ref _texGenre, ref _lastGenre, "   Genre: " + (engine.Chart.Header.Genre ?? ""), 187, 19);
-            if (_texGenre.HasValue) Raylib.DrawTexture(_texGenre.Value, 202, 40, Color.White);
-
-            string artistLabel = engine.Chart.IsOjn ? "   Noter: " : "   Artist: ";
-            string artistValue = engine.Chart.IsOjn
-                ? (!string.IsNullOrEmpty(engine.Chart.Header.Noter) ? engine.Chart.Header.Noter : (engine.Chart.Header.Artist ?? ""))
-                : (engine.Chart.Header.Artist ?? "");
-            UpdateBoxTexture(ref _texArtist, ref _lastArtist, artistLabel + artistValue, 187, 19);
-            if (_texArtist.HasValue) Raylib.DrawTexture(_texArtist.Value, 202, 72, Color.White);
-
-            string notesStr = $"   Notes: {engine.Chart.TotalNoteCount}";
-            UpdateBoxTexture(ref _texNotes, ref _lastNotes, notesStr, 187, 19);
-            if (_texNotes.HasValue) Raylib.DrawTexture(_texNotes.Value, 202, 104, Color.White);
-
-            UpdateBoxTexture(ref _texMeasure, ref _lastMeasure, "   Measure: " + currentMeasure, 187, 19);
-            if (_texMeasure.HasValue) Raylib.DrawTexture(_texMeasure.Value, 202, 136, Color.White);
-
-            UpdateBoxTexture(ref _texTime, ref _lastTime, "   Time: " + timeStr, 187, 19);
-            if (_texTime.HasValue) Raylib.DrawTexture(_texTime.Value, 202, 168, Color.White);
+            DrawTextBoxRow(ref _texGenre, ref _lastGenre, "   Genre: " + (engine.Chart.Header.Genre ?? ""), 40);
+            DrawTextBoxRow(ref _texArtist, ref _lastArtist, ResolveArtistDisplayText(engine.Chart), 72);
+            DrawTextBoxRow(ref _texNotes, ref _lastNotes, $"   Notes: {engine.Chart.TotalNoteCount}", 104);
+            DrawTextBoxRow(ref _texMeasure, ref _lastMeasure, "   Measure: " + currentMeasure, 136);
+            DrawTextBoxRow(ref _texTime, ref _lastTime, "   Time: " + timeStr, 168);
 
             string bpmStr = Math.Abs(engine.MusicSpeed - 1.0f) > 0.001f
                 ? $"   BPM: {currentBpm:0.0} (Scale: {currentBpm * engine.MusicSpeed:0.0})"
                 : $"   BPM: {currentBpm:0.0}";
-            UpdateBoxTexture(ref _texBpm, ref _lastBpm, bpmStr, 187, 19);
-            if (_texBpm.HasValue) Raylib.DrawTexture(_texBpm.Value, 202, 200, Color.White);
+            DrawTextBoxRow(ref _texBpm, ref _lastBpm, bpmStr, 200);
 
-            string playSpeedStr = engine.PlaySpeed == 0.25f ? "0.25" : engine.PlaySpeed.ToString("0.0");
-            UpdateBoxTexture(ref _texPlaySpeed, ref _lastPlaySpeed, "   Play Speed: " + playSpeedStr, 187, 19);
-            if (_texPlaySpeed.HasValue) Raylib.DrawTexture(_texPlaySpeed.Value, 202, 232, Color.White);
+            string playSpeedStr = Math.Abs(engine.PlaySpeed - 0.25f) < 0.001f ? "0.25" : engine.PlaySpeed.ToString("0.0");
+            DrawTextBoxRow(ref _texPlaySpeed, ref _lastPlaySpeed, "   Play Speed: " + playSpeedStr, 232);
+            DrawTextBoxRow(ref _texMusicSpeed, ref _lastMusicSpeed, "   Music Speed: " + engine.MusicSpeed.ToString("0.0"), 264);
 
-            UpdateBoxTexture(ref _texMusicSpeed, ref _lastMusicSpeed, "   Music Speed: " + engine.MusicSpeed.ToString("0.0"), 187, 19);
-            if (_texMusicSpeed.HasValue) Raylib.DrawTexture(_texMusicSpeed.Value, 202, 264, Color.White);
+            DrawCheckboxRow(ref _texKeyCheck, ref _lastKeyCheck, "   KEY", engine.IsKeySoundEnabled, 296);
+            DrawCheckboxRow(ref _texBgmCheck, ref _lastBgmCheck, "   BGM", engine.IsBgmEnabled, 328);
+            DrawCheckboxRow(ref _texAutoCheck, ref _lastEffectCheck, "   EFFECT", engine.ShowEffect, 360);
+        }
 
-            UpdateCheckboxTexture(ref _texKeyCheck, ref _lastKeyCheck, "   KEY", engine.IsKeySoundEnabled, 187, 19);
-            if (_texKeyCheck.HasValue) Raylib.DrawTexture(_texKeyCheck.Value, 202, 296, Color.White);
+        private void DrawTextBoxRow(ref Texture2D? tex, ref string lastText, string text, int y)
+        {
+            UpdateBoxTexture(ref tex, ref lastText, text, 187, 19);
+            if (tex.HasValue) Raylib.DrawTexture(tex.Value, 202, y, Color.White);
+        }
 
-            UpdateCheckboxTexture(ref _texBgmCheck, ref _lastBgmCheck, "   BGM", engine.IsBgmEnabled, 187, 19);
-            if (_texBgmCheck.HasValue) Raylib.DrawTexture(_texBgmCheck.Value, 202, 328, Color.White);
+        private void DrawCheckboxRow(ref Texture2D? tex, ref bool lastCheck, string label, bool isChecked, int y)
+        {
+            UpdateCheckboxTexture(ref tex, ref lastCheck, label, isChecked, 187, 19);
+            if (tex.HasValue) Raylib.DrawTexture(tex.Value, 202, y, Color.White);
+        }
 
-            UpdateCheckboxTexture(ref _texAutoCheck, ref _lastEffectCheck, "   EFFECT", engine.ShowEffect, 187, 19);
-            if (_texAutoCheck.HasValue) Raylib.DrawTexture(_texAutoCheck.Value, 202, 360, Color.White);
-
-            DrawProgressBar(202, 392, 187, 19, engine);
-            DrawLowerPanel(202, 424, 187, 171, engine);
-
-            Vector2 mouse = Raylib.GetMousePosition();
-
-            if (engine.Chart.IsOjn && mouse.Y >= 431 && mouse.Y <= 455)
+        private static string ResolveArtistDisplayText(BmsChart chart)
+        {
+            if (!chart.IsOjn)
             {
-                if (mouse.X >= 208 && mouse.X <= 263 && engine.Chart.AvailableDifficulties[(int)OjnDifficulty.EX] && engine.Chart.CurrentDifficulty != OjnDifficulty.EX)
-                {
-                    Raylib.DrawRectangleLines(208, 431, 55, 24, new Color(0, 220, 255, 200));
-                }
-                else if (mouse.X >= 268 && mouse.X <= 323 && engine.Chart.AvailableDifficulties[(int)OjnDifficulty.NX] && engine.Chart.CurrentDifficulty != OjnDifficulty.NX)
-                {
-                    Raylib.DrawRectangleLines(268, 431, 55, 24, new Color(0, 220, 255, 200));
-                }
-                else if (mouse.X >= 328 && mouse.X <= 383 && engine.Chart.AvailableDifficulties[(int)OjnDifficulty.HX] && engine.Chart.CurrentDifficulty != OjnDifficulty.HX)
-                {
-                    Raylib.DrawRectangleLines(328, 431, 55, 24, new Color(0, 220, 255, 200));
-                }
+                return "   Artist: " + (chart.Header.Artist ?? "");
             }
 
+            string value = !string.IsNullOrEmpty(chart.Header.Noter)
+                ? chart.Header.Noter
+                : (chart.Header.Artist ?? "");
+            return "   Noter: " + value;
+        }
+
+        private static void DrawDifficultyHoverHighlight(GameEngine engine, Vector2 mouse)
+        {
+            if (!engine.Chart.IsOjn || mouse.Y < 431 || mouse.Y > 455) return;
+
+            int[] btnStarts = { 208, 268, 328 };
+            for (int d = 0; d < 3; d++)
+            {
+                int startX = btnStarts[d];
+                if (mouse.X >= startX && mouse.X <= startX + 55 &&
+                    engine.Chart.AvailableDifficulties[d] &&
+                    engine.Chart.CurrentDifficulty != (OjnDifficulty)d)
+                {
+                    Raylib.DrawRectangleLines(startX, 431, 55, 24, new Color(0, 220, 255, 200));
+                    break;
+                }
+            }
+        }
+
+        private void DrawSidebarTooltips(GameEngine engine, Vector2 mouse)
+        {
             bool isOverProgressBar = mouse.X >= 200 && mouse.X <= 391 && mouse.Y >= 388 && mouse.Y <= 415;
             if (Environment.GetEnvironmentVariable("O2_TEST_HOVER") == "1")
             {
@@ -158,37 +179,40 @@ namespace O2Play
                     mouse = new Vector2(295, 401);
                 }
             }
+
             if (engine.TotalDuration > 0 && (isOverProgressBar || engine.IsDraggingProgress))
             {
                 float frac = engine.IsDraggingProgress ? engine.DragFrac : Math.Clamp((mouse.X - 203f) / 184f, 0f, 1f);
-                int hoverMeasure = 0;
-                if (engine.Chart.Measures.Count > 0)
-                {
-                    hoverMeasure = Math.Clamp((int)Math.Floor(frac * engine.Chart.Measures.Count), 0, engine.Chart.Measures.Count - 1);
-                }
+                int hoverMeasure = engine.Chart.Measures.Count > 0
+                    ? Math.Clamp((int)Math.Floor(frac * engine.Chart.Measures.Count), 0, engine.Chart.Measures.Count - 1)
+                    : 0;
                 DrawTooltip((int)mouse.X, 376, hoverMeasure.ToString());
+                return;
             }
-            else if (engine.Chart.IsOjn && mouse.Y >= 431 && mouse.Y <= 455)
+
+            if (!engine.Chart.IsOjn || mouse.Y < 431 || mouse.Y > 455) return;
+
+            if (mouse.X >= 208 && mouse.X <= 263)
             {
-                if (mouse.X >= 208 && mouse.X <= 263)
-                {
-                    int notes = engine.Chart.DifficultyNoteCounts[(int)OjnDifficulty.EX];
-                    DrawTooltip((int)mouse.X, 415, engine.Chart.AvailableDifficulties[(int)OjnDifficulty.EX] ? $"Easy - {notes} notes" : "EX not available");
-                }
-                else if (mouse.X >= 268 && mouse.X <= 323)
-                {
-                    int notes = engine.Chart.DifficultyNoteCounts[(int)OjnDifficulty.NX];
-                    DrawTooltip((int)mouse.X, 415, engine.Chart.AvailableDifficulties[(int)OjnDifficulty.NX] ? $"Normal - {notes} notes" : "NX not available");
-                }
-                else if (mouse.X >= 328 && mouse.X <= 383)
-                {
-                    int notes = engine.Chart.DifficultyNoteCounts[(int)OjnDifficulty.HX];
-                    DrawTooltip((int)mouse.X, 415, engine.Chart.AvailableDifficulties[(int)OjnDifficulty.HX] ? $"Hard - {notes} notes" : "HX not available");
-                }
+                int notes = engine.Chart.DifficultyNoteCounts[(int)OjnDifficulty.EX];
+                string tip = engine.Chart.AvailableDifficulties[(int)OjnDifficulty.EX] ? $"Easy - {notes} notes" : "EX not available";
+                DrawTooltip((int)mouse.X, 415, tip);
+            }
+            else if (mouse.X >= 268 && mouse.X <= 323)
+            {
+                int notes = engine.Chart.DifficultyNoteCounts[(int)OjnDifficulty.NX];
+                string tip = engine.Chart.AvailableDifficulties[(int)OjnDifficulty.NX] ? $"Normal - {notes} notes" : "NX not available";
+                DrawTooltip((int)mouse.X, 415, tip);
+            }
+            else if (mouse.X >= 328 && mouse.X <= 383)
+            {
+                int notes = engine.Chart.DifficultyNoteCounts[(int)OjnDifficulty.HX];
+                string tip = engine.Chart.AvailableDifficulties[(int)OjnDifficulty.HX] ? $"Hard - {notes} notes" : "HX not available";
+                DrawTooltip((int)mouse.X, 415, tip);
             }
         }
 
-        private void DrawProgressBar(int x, int y, int w, int h, GameEngine engine)
+        private static void DrawProgressBar(int x, int y, int w, int h, GameEngine engine)
         {
             Raylib.DrawRectangle(x, y, w, h, new Color(64, 0, 0, 255));
             Raylib.DrawRectangle(x, y, w, 1, new Color(128, 128, 128, 255));
@@ -217,103 +241,119 @@ namespace O2Play
                 _lastLowerDifficulty = engine.Chart.CurrentDifficulty;
                 UnloadTex(ref _texLowerPanel);
 
-                using (var bmp = CreateBitmap(w, h))
-                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                using var bmp = CreateBitmap(w, h);
+                using var g = System.Drawing.Graphics.FromImage(bmp);
+                g.Clear(System.Drawing.Color.FromArgb(0, 80, 110));
+                using (var borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(0, 50, 75)))
                 {
-                    g.Clear(System.Drawing.Color.FromArgb(0, 80, 110));
-                    using (var borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(0, 50, 75)))
-                    {
-                        g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
-                    }
-
-                    using (var fontTitle = CreateFont("Arial", 8.5f, System.Drawing.FontStyle.Bold))
-                    using (var fontText = CreateFont("Arial", 7.5f, System.Drawing.FontStyle.Regular))
-                    using (var fontBtn = CreateFont("Arial", 7.5f, System.Drawing.FontStyle.Bold))
-                    using (var brushTitle = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(200, 230, 255)))
-                    using (var brushText = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(170, 200, 220)))
-                    {
-                        if (engine.Chart.IsOjn)
-                        {
-                            int[] btnX = { 6, 66, 126 };
-                            int btnW = 55;
-                            int btnH = 24;
-                            string[] names = { "EX", "NX", "HX" };
-
-                            for (int d = 0; d < 3; d++)
-                            {
-                                bool avail = engine.Chart.AvailableDifficulties[d];
-                                bool isCurrent = (engine.Chart.CurrentDifficulty == (OjnDifficulty)d);
-                                int lvl = engine.Chart.DifficultyLevels[d];
-                                string label = avail ? $"{names[d]} {lvl}" : $"{names[d]} --";
-
-                                var btnRect = new System.Drawing.Rectangle(btnX[d], 7, btnW, btnH);
-
-                                System.Drawing.Color bgColor = isCurrent
-                                    ? System.Drawing.Color.FromArgb(0, 125, 175)
-                                    : (avail ? System.Drawing.Color.FromArgb(0, 48, 70) : System.Drawing.Color.FromArgb(0, 35, 50));
-                                System.Drawing.Color borderColor = isCurrent
-                                    ? System.Drawing.Color.FromArgb(0, 240, 255)
-                                    : (avail ? System.Drawing.Color.FromArgb(0, 90, 125) : System.Drawing.Color.FromArgb(0, 50, 70));
-                                System.Drawing.Color textColor = isCurrent
-                                    ? System.Drawing.Color.FromArgb(255, 255, 255)
-                                    : (avail ? System.Drawing.Color.FromArgb(160, 200, 220) : System.Drawing.Color.FromArgb(80, 105, 120));
-
-                                using (var bgBrush = new System.Drawing.SolidBrush(bgColor))
-                                {
-                                    g.FillRectangle(bgBrush, btnRect);
-                                }
-                                using (var pen = new System.Drawing.Pen(borderColor, isCurrent ? 1.5f : 1.0f))
-                                {
-                                    g.DrawRectangle(pen, btnRect.X, btnRect.Y, btnRect.Width - 1, btnRect.Height - 1);
-                                }
-                                using (var textBrush = new System.Drawing.SolidBrush(textColor))
-                                using (var sf = new System.Drawing.StringFormat { Alignment = System.Drawing.StringAlignment.Center, LineAlignment = System.Drawing.StringAlignment.Center })
-                                {
-                                    g.DrawString(label, fontBtn, textBrush, btnRect, sf);
-                                }
-                            }
-
-                            using (var divPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(0, 60, 85)))
-                            {
-                                g.DrawLine(divPen, 6, 36, w - 7, 36);
-                            }
-                        }
-
-                        var shortcutLines = new List<(string text, bool isTitle)>();
-                        shortcutLines.Add(("Shortcuts:", true));
-                        shortcutLines.Add(("[O]        Open BMS/OJN", false));
-                        shortcutLines.Add(("[F1 / F2]  Play Speed", false));
-                        shortcutLines.Add(("[1 / 2 / 3] Music Speed", false));
-                        shortcutLines.Add(("[Space]    Pause / Resume", false));
-                        shortcutLines.Add(("[Esc]      Exit viewer", false));
-
-                        float areaTop = engine.Chart.IsOjn ? 37f : 0f;
-                        float areaHeight = h - areaTop;
-                        float lineSpacing = 18f;
-                        float textBlockHeight = (shortcutLines.Count - 1) * lineSpacing + 14f;
-                        float startY = areaTop + MathF.Max(0f, (areaHeight - textBlockHeight) / 2f);
-
-                        for (int i = 0; i < shortcutLines.Count; i++)
-                        {
-                            var line = shortcutLines[i];
-                            float curY = startY + (i * lineSpacing);
-                            if (line.isTitle)
-                            {
-                                g.DrawString(line.text, fontTitle, brushTitle, new System.Drawing.PointF(10, curY));
-                            }
-                            else
-                            {
-                                g.DrawString(line.text, fontText, brushText, new System.Drawing.PointF(10, curY));
-                            }
-                        }
-                    }
-
-                    _texLowerPanel = BitmapToTexture2D(bmp);
+                    g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
                 }
+
+                if (engine.Chart.IsOjn)
+                {
+                    DrawOjnDifficultyButtons(g, engine, w);
+                }
+
+                DrawShortcutsList(g, engine.Chart.IsOjn, h);
+                _texLowerPanel = BitmapToTexture2D(bmp);
             }
 
             if (_texLowerPanel.HasValue)
                 Raylib.DrawTexture(_texLowerPanel.Value, x, y, Color.White);
+        }
+
+        private static void DrawOjnDifficultyButtons(System.Drawing.Graphics g, GameEngine engine, int panelWidth)
+        {
+            int[] btnX = { 6, 66, 126 };
+            const int btnW = 55;
+            const int btnH = 24;
+            string[] names = { "EX", "NX", "HX" };
+
+            using var fontBtn = CreateFont(UiFontFamily, 7.5f, System.Drawing.FontStyle.Bold);
+            using var sf = new System.Drawing.StringFormat { Alignment = System.Drawing.StringAlignment.Center, LineAlignment = System.Drawing.StringAlignment.Center };
+
+            for (int d = 0; d < 3; d++)
+            {
+                bool avail = engine.Chart.AvailableDifficulties[d];
+                bool isCurrent = engine.Chart.CurrentDifficulty == (OjnDifficulty)d;
+                int lvl = engine.Chart.DifficultyLevels[d];
+                string label = avail ? $"{names[d]} {lvl}" : $"{names[d]} --";
+                var btnRect = new System.Drawing.Rectangle(btnX[d], 7, btnW, btnH);
+
+                var (bgColor, borderColor, textColor) = GetDifficultyButtonColors(isCurrent, avail);
+                using (var bgBrush = new System.Drawing.SolidBrush(bgColor))
+                {
+                    g.FillRectangle(bgBrush, btnRect);
+                }
+                using (var pen = new System.Drawing.Pen(borderColor, isCurrent ? 1.5f : 1.0f))
+                {
+                    g.DrawRectangle(pen, btnRect.X, btnRect.Y, btnRect.Width - 1, btnRect.Height - 1);
+                }
+                using (var textBrush = new System.Drawing.SolidBrush(textColor))
+                {
+                    g.DrawString(label, fontBtn, textBrush, btnRect, sf);
+                }
+            }
+
+            using var divPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(0, 60, 85));
+            g.DrawLine(divPen, 6, 36, panelWidth - 7, 36);
+        }
+
+        private static (System.Drawing.Color Bg, System.Drawing.Color Border, System.Drawing.Color Text) GetDifficultyButtonColors(bool isCurrent, bool isAvailable)
+        {
+            if (isCurrent)
+            {
+                return (
+                    System.Drawing.Color.FromArgb(0, 125, 175),
+                    System.Drawing.Color.FromArgb(0, 240, 255),
+                    System.Drawing.Color.FromArgb(255, 255, 255));
+            }
+            if (isAvailable)
+            {
+                return (
+                    System.Drawing.Color.FromArgb(0, 48, 70),
+                    System.Drawing.Color.FromArgb(0, 90, 125),
+                    System.Drawing.Color.FromArgb(160, 200, 220));
+            }
+            return (
+                System.Drawing.Color.FromArgb(0, 35, 50),
+                System.Drawing.Color.FromArgb(0, 50, 70),
+                System.Drawing.Color.FromArgb(80, 105, 120));
+        }
+
+        private static void DrawShortcutsList(System.Drawing.Graphics g, bool isOjn, int panelHeight)
+        {
+            using var fontTitle = CreateFont(UiFontFamily, 8.5f, System.Drawing.FontStyle.Bold);
+            using var fontText = CreateFont(UiFontFamily, 7.5f, System.Drawing.FontStyle.Regular);
+            using var brushTitle = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(200, 230, 255));
+            using var brushText = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(170, 200, 220));
+
+            var shortcutLines = new List<(string text, bool isTitle)>
+            {
+                ("Shortcuts:", true),
+                ("[O]        Open BMS/OJN", false),
+                ("[F1 / F2]  Play Speed", false),
+                ("[1 / 2 / 3] Music Speed", false),
+                ("[Space]    Pause / Resume", false),
+                ("[Esc]      Exit viewer", false)
+            };
+
+            float areaTop = isOjn ? 37f : 0f;
+            float areaHeight = panelHeight - areaTop;
+            const float lineSpacing = 18f;
+            float textBlockHeight = (shortcutLines.Count - 1) * lineSpacing + 14f;
+            float startY = areaTop + MathF.Max(0f, (areaHeight - textBlockHeight) / 2f);
+
+            for (int i = 0; i < shortcutLines.Count; i++)
+            {
+                var line = shortcutLines[i];
+                float curY = startY + (i * lineSpacing);
+                g.DrawString(
+                    line.text,
+                    line.isTitle ? fontTitle : fontText,
+                    line.isTitle ? brushTitle : brushText,
+                    new System.Drawing.PointF(10, curY));
+            }
         }
 
         private void DrawTooltip(int mouseX, int y, string text)
@@ -327,7 +367,7 @@ namespace O2Play
 
                 int tipH = 15;
                 int tipW;
-                using (var font = CreateFont("Arial", 7.5f, System.Drawing.FontStyle.Bold))
+                using (var font = CreateFont(UiFontFamily, 7.5f, System.Drawing.FontStyle.Bold))
                 using (var tempBmp = CreateBitmap(1, 1))
                 using (var gTemp = System.Drawing.Graphics.FromImage(tempBmp))
                 {
@@ -342,7 +382,7 @@ namespace O2Play
                 using var borderPen = new System.Drawing.Pen(System.Drawing.Color.Black);
                 g.DrawRectangle(borderPen, 0, 0, tipW - 1, tipH - 1);
 
-                using var fontText = CreateFont("Arial", 7.5f, System.Drawing.FontStyle.Bold);
+                using var fontText = CreateFont(UiFontFamily, 7.5f, System.Drawing.FontStyle.Bold);
                 using var brush = new System.Drawing.SolidBrush(System.Drawing.Color.Black);
                 using var sf = new System.Drawing.StringFormat
                 {
@@ -394,7 +434,7 @@ namespace O2Play
                     g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
                 }
 
-                using (var font = CreateFont("Arial", 8.5f, System.Drawing.FontStyle.Bold))
+                using (var font = CreateFont(UiFontFamily, 8.5f, System.Drawing.FontStyle.Bold))
                 using (var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(240, 245, 255)))
                 using (var sf = new System.Drawing.StringFormat { Alignment = System.Drawing.StringAlignment.Center, LineAlignment = System.Drawing.StringAlignment.Center, Trimming = System.Drawing.StringTrimming.EllipsisCharacter })
                 {
@@ -406,6 +446,18 @@ namespace O2Play
             }
         }
 
+        private static void DrawBoxFrameAndText(System.Drawing.Graphics g, string text, int w, int h)
+        {
+            g.Clear(System.Drawing.Color.FromArgb(64, 0, 0));
+
+            using var borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(32, 0, 0));
+            g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
+
+            using var font = CreateFont(UiFontFamily, 8.5f, System.Drawing.FontStyle.Bold);
+            using var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(192, 192, 192));
+            g.DrawString(text, font, textBrush, new System.Drawing.PointF(0, 2));
+        }
+
         private void UpdateBoxTexture(ref Texture2D? tex, ref string lastText, string text, int w, int h)
         {
             if (text == lastText && tex.HasValue) return;
@@ -414,18 +466,7 @@ namespace O2Play
             using (var bmp = CreateBitmap(w, h))
             using (var g = System.Drawing.Graphics.FromImage(bmp))
             {
-                g.Clear(System.Drawing.Color.FromArgb(64, 0, 0));
-
-                using (var borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(32, 0, 0)))
-                {
-                    g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
-                }
-
-                using (var font = CreateFont("Arial", 8.5f, System.Drawing.FontStyle.Bold))
-                using (var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(192, 192, 192)))
-                {
-                    g.DrawString(text, font, textBrush, new System.Drawing.PointF(0, 2));
-                }
+                DrawBoxFrameAndText(g, text, w, h);
 
                 UnloadTex(ref tex);
                 tex = BitmapToTexture2D(bmp);
@@ -440,18 +481,7 @@ namespace O2Play
             using (var bmp = CreateBitmap(w, h))
             using (var g = System.Drawing.Graphics.FromImage(bmp))
             {
-                g.Clear(System.Drawing.Color.FromArgb(64, 0, 0));
-
-                using (var borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(32, 0, 0)))
-                {
-                    g.DrawRectangle(borderPen, 0, 0, w - 1, h - 1);
-                }
-
-                using (var font = CreateFont("Arial", 8.5f, System.Drawing.FontStyle.Bold))
-                using (var textBrush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(192, 192, 192)))
-                {
-                    g.DrawString(label, font, textBrush, new System.Drawing.PointF(0, 2));
-                }
+                DrawBoxFrameAndText(g, label, w, h);
 
                 int boxSize = 13;
                 int boxX = w - 27;
@@ -494,24 +524,19 @@ namespace O2Play
             return new System.Drawing.Font(familyName, pixelSize, style, System.Drawing.GraphicsUnit.Pixel);
         }
 
-        public unsafe Texture2D BitmapToTexture2D(System.Drawing.Bitmap bmp)
+        public static Texture2D BitmapToTexture2D(System.Drawing.Bitmap bmp)
         {
             using var ms = new MemoryStream();
             bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
             byte[] bytes = ms.ToArray();
-            Raylib_cs.Image img;
-            fixed (byte* pExt = ".png\0"u8)
-            fixed (byte* p = bytes)
-            {
-                img = Raylib.LoadImageFromMemory((sbyte*)pExt, p, bytes.Length);
-            }
+            Raylib_cs.Image img = Raylib.LoadImageFromMemory(".png", bytes);
             var tex = Raylib.LoadTextureFromImage(img);
             Raylib.UnloadImage(img);
             Raylib.SetTextureFilter(tex, TextureFilter.Point);
             return tex;
         }
 
-        private void UnloadTex(ref Texture2D? tex)
+        private static void UnloadTex(ref Texture2D? tex)
         {
             if (tex.HasValue && tex.Value.Id > 0)
             {

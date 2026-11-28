@@ -16,12 +16,9 @@ namespace O2Play
         public static void ForceForegroundWindow(IntPtr hWnd) => IpcManager.ForceForegroundWindow(hWnd);
         public static bool AllowSetForegroundWindow(int dwProcessId) => IpcManager.AllowSetForegroundWindow(dwProcessId);
 
-        // Exported flags for NVIDIA Optimus and AMD PowerXpress to request discrete GPU
-        [UnmanagedCallersOnly(EntryPoint = "NvOptimusEnablement")]
-        public static uint NvOptimusEnablement() => 0x00000001;
-
-        [UnmanagedCallersOnly(EntryPoint = "AmdPowerXpressRequestHighPerformance")]
-        public static int AmdPowerXpressRequestHighPerformance() => 1;
+        // Flags for NVIDIA Optimus and AMD PowerXpress to request discrete GPU
+        public const uint NvOptimusEnablement = 0x00000001;
+        public const int AmdPowerXpressRequestHighPerformance = 1;
 
         [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
         private static extern uint TimeBeginPeriod(uint uMilliseconds);
@@ -46,12 +43,29 @@ namespace O2Play
         [DllImport("user32.dll", ExactSpelling = true)]
         private static extern bool KillTimer(IntPtr hWnd, IntPtr nIDEvent);
 
+        [DllImport("raylib", CallingConvention = CallingConvention.Cdecl, EntryPoint = "GetWindowHandle")]
+        private static extern IntPtr GetRaylibWindowHandle();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr LoadImageW(IntPtr hInst, IntPtr name, uint type, int cx, int cy, uint fuLoad);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        private const uint IMAGE_ICON = 1;
+        private const uint LR_DEFAULTSIZE = 0x0040;
+        private const uint LR_SHARED = 0x8000;
+        private const uint WM_SETICON = 0x0080;
+        private static readonly IntPtr IDI_APP_ICON = new IntPtr(32512);
+
         private const uint WM_TIMER = 0x0113;
         private const uint WM_ENTERSIZEMOVE = 0x0231;
         private const uint WM_EXITSIZEMOVE = 0x0232;
         private const int DragTimerId = 9999;
 
-        private SubclassProc? _subclassProc;
         private bool _isModalDragging = false;
         private long _lastFrameTick = 0;
 
@@ -65,46 +79,22 @@ namespace O2Play
         private bool _exitRequested = false;
 
         private readonly ConcurrentQueue<string[]> _pendingIpcCommands = new();
-        private CancellationTokenSource? _ipcCancelSource;
 
         private bool _cmdPlay = false;
         private int _cmdMeasure = 0;
-
-        private void StartIpcServer()
-        {
-            _ipcCancelSource = new CancellationTokenSource();
-            IpcManager.StartIpcServer(args => _pendingIpcCommands.Enqueue(args), _ipcCancelSource.Token);
-        }
 
         public void ProcessCommandLineArgs(string[] args, bool isInitial = false)
         {
             if (args.Length == 0)
             {
-                if (!isInitial)
-                {
-                    ForceForegroundWindow(GetHwnd());
-                }
+                if (!isInitial) ForceForegroundWindow(GetHwnd());
                 return;
             }
 
             var parsed = CommandLineParser.Parse(args);
-
             if (parsed.IsStop)
             {
-                if (isInitial)
-                {
-                    _exitRequested = true;
-                    return;
-                }
-
-                _pausedDueToBackground = false;
-                if (_engine != null)
-                {
-                    _engine.IsPlaying = false;
-                    _engine.Audio.StopAll();
-                    _engine.Audio.StopBgm();
-                    _engine.SeekTo(0);
-                }
+                HandleStopCommand(isInitial);
                 return;
             }
 
@@ -114,37 +104,56 @@ namespace O2Play
                 _pendingDifficultyToLoad = parsed.Difficulty.HasValue ? (int)parsed.Difficulty.Value : -1;
                 _cmdPlay = parsed.IsPlay;
                 _cmdMeasure = parsed.Measure;
-                if (!isInitial)
-                {
-                    ForceForegroundWindow(GetHwnd());
-                }
+                if (!isInitial) ForceForegroundWindow(GetHwnd());
+                return;
             }
-            else if (parsed.IsPlay)
+
+            if (parsed.IsPlay)
             {
-                _pausedDueToBackground = false;
-                if (_engine != null)
-                {
-                    if (parsed.Measure > 0 && _chart.Notes.Count > 0)
-                    {
-                        double targetTime = _chart.TickToSeconds(parsed.Measure * 192.0);
-                        _engine.SeekTo(targetTime);
-                    }
-                    _engine.Resume();
-                }
-                if (!isInitial)
-                {
-                    ForceForegroundWindow(GetHwnd());
-                }
+                HandlePlayCommand(parsed, isInitial);
+                return;
             }
-            else if (!isInitial)
+
+            if (!isInitial) ForceForegroundWindow(GetHwnd());
+        }
+
+        private void HandleStopCommand(bool isInitial)
+        {
+            if (isInitial)
             {
-                ForceForegroundWindow(GetHwnd());
+                _exitRequested = true;
+                return;
             }
+
+            _pausedDueToBackground = false;
+            if (_engine != null)
+            {
+                _engine.IsPlaying = false;
+                _engine.Audio.StopAll();
+                _engine.Audio.StopBgm();
+                _engine.SeekTo(0);
+            }
+        }
+
+        private void HandlePlayCommand(LaunchArguments parsed, bool isInitial)
+        {
+            _pausedDueToBackground = false;
+            if (_engine != null)
+            {
+                if (parsed.Measure > 0 && _chart.Notes.Count > 0)
+                {
+                    double targetTime = _chart.TickToSeconds(parsed.Measure * 192.0);
+                    _engine.SeekTo(targetTime);
+                }
+                _engine.Resume();
+            }
+            if (!isInitial) ForceForegroundWindow(GetHwnd());
         }
 
         public void Run(string[] initialArgs)
         {
-            StartIpcServer();
+            using var ipcCancelSource = new CancellationTokenSource();
+            IpcManager.StartIpcServer(args => _pendingIpcCommands.Enqueue(args), ipcCancelSource.Token);
 
             GraphicsManager.InitializeGpuPreference();
 
@@ -152,6 +161,7 @@ namespace O2Play
             try
             {
                 Raylib.InitWindow(391, 600, "O2Viewer");
+                ApplyExecutableIcon(GetHwnd());
                 Raylib.SetExitKey(KeyboardKey.Null); // GameEngine handles Escape when window is focused
                 Raylib.SetTargetFPS(0);
 
@@ -174,132 +184,146 @@ namespace O2Play
                 _engine.RequestChangeDifficulty += ChangeOjnDifficulty;
 
                 IntPtr hwnd = GetHwnd();
-                _subclassProc = WindowSubclass;
-                SetWindowSubclass(hwnd, _subclassProc, (UIntPtr)1, UIntPtr.Zero);
+                SubclassProc subclassProc = WindowSubclass;
+                SetWindowSubclass(hwnd, subclassProc, (UIntPtr)1, UIntPtr.Zero);
 
                 if (initialArgs.Length > 0)
                 {
                     ProcessCommandLineArgs(initialArgs, isInitial: true);
                     if (_exitRequested)
                     {
-                        if (hwnd != IntPtr.Zero && _subclassProc != null)
-                        {
-                            KillTimer(hwnd, (IntPtr)DragTimerId);
-                            RemoveWindowSubclass(hwnd, _subclassProc, (UIntPtr)1);
-                        }
-                        _audio.StopAll();
-                        _engine?.Dispose();
-                        Raylib.CloseWindow();
+                        CleanupBeforeExit(hwnd, subclassProc, ipcCancelSource);
                         return;
                     }
                 }
 
-                int _testFrameCounter = 0;
-                _lastFrameTick = System.Diagnostics.Stopwatch.GetTimestamp();
-                double targetFps = UserSettings.Load().FPSTarget > 0 ? UserSettings.Load().FPSTarget : 500.0;
-
-                while (!Raylib.WindowShouldClose())
-                {
-                    while (_pendingIpcCommands.TryDequeue(out var ipcArgs))
-                    {
-                        ProcessCommandLineArgs(ipcArgs, isInitial: false);
-                    }
-
-                    if (Raylib.IsWindowFocused() && Raylib.IsKeyPressed(KeyboardKey.Escape))
-                    {
-                        break;
-                    }
-
-                    if (Raylib.IsFileDropped())
-                    {
-                        var dropped = Raylib.LoadDroppedFiles();
-                        unsafe
-                        {
-                            for (int i = 0; i < (int)dropped.Count; i++)
-                            {
-                                if (dropped.Paths != null && dropped.Paths[i] != null)
-                                {
-                                    string? file = Marshal.PtrToStringUTF8((IntPtr)dropped.Paths[i]);
-                                    if (!string.IsNullOrEmpty(file) &&
-                                        (file.EndsWith(".bms", StringComparison.OrdinalIgnoreCase) ||
-                                         file.EndsWith(".bme", StringComparison.OrdinalIgnoreCase) ||
-                                         file.EndsWith(".bml", StringComparison.OrdinalIgnoreCase) ||
-                                         file.EndsWith(".ojn", StringComparison.OrdinalIgnoreCase)))
-                                    {
-                                        _pendingFileToLoad = file;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        Raylib.UnloadDroppedFiles(dropped);
-                    }
-
-                    if (_pendingFileToLoad != null)
-                    {
-                        string file = _pendingFileToLoad;
-                        OjnDifficulty? diff = _pendingDifficultyToLoad >= 0 ? (OjnDifficulty)_pendingDifficultyToLoad : null;
-                        _pendingFileToLoad = null;
-                        _pendingDifficultyToLoad = -1;
-                        LoadBmsFile(file, diff);
-                    }
-
-                    bool isWindowActive = (Raylib.IsWindowFocused() || _isModalDragging) && !Raylib.IsWindowMinimized();
-
-                    if (!isWindowActive)
-                    {
-                        if (_engine.IsPlaying && !_pausedDueToBackground)
-                        {
-                            _pausedDueToBackground = true;
-                            _engine.Pause();
-                        }
-                    }
-                    else
-                    {
-                        if (_pausedDueToBackground)
-                        {
-                            _pausedDueToBackground = false;
-                            if (_engine.CanResume())
-                            {
-                                _engine.Resume();
-                            }
-                        }
-                    }
-
-                    // Throttle frame rate when unfocused or minimized to keep CPU cool
-                    double effectiveTargetFps = isWindowActive ? targetFps : Math.Min(60.0, targetFps);
-                    float dt = (float)PreciseFrameLimit(ref _lastFrameTick, effectiveTargetFps);
-                    _audio.Update();
-                    _engine.IsWindowFocused = isWindowActive;
-                    _engine.Update(dt);
-
-                    Raylib.BeginDrawing();
-                    Raylib.ClearBackground(new Color(0, 96, 128, 255));
-                    _engine.Draw();
-                    Raylib.EndDrawing();
-
-                    string? testExitEnv = Environment.GetEnvironmentVariable("O2_TEST_EXIT_FRAMES");
-                    if (testExitEnv != null && int.TryParse(testExitEnv, out int maxFrames) && ++_testFrameCounter >= maxFrames)
-                    {
-                        break;
-                    }
-                }
-
-                if (hwnd != IntPtr.Zero && _subclassProc != null)
-                {
-                    KillTimer(hwnd, (IntPtr)DragTimerId);
-                    RemoveWindowSubclass(hwnd, _subclassProc, (UIntPtr)1);
-                }
-
-                _ipcCancelSource?.Cancel();
-                _audio.StopAll();
-                _engine?.Dispose();
-                Raylib.CloseWindow();
+                RunMainLoop();
+                CleanupBeforeExit(hwnd, subclassProc, ipcCancelSource);
+                GC.KeepAlive(subclassProc);
             }
             finally
             {
                 TimeEndPeriod(1);
             }
+        }
+
+        private void RunMainLoop()
+        {
+            int testFrameCounter = 0;
+            _lastFrameTick = System.Diagnostics.Stopwatch.GetTimestamp();
+            double targetFps = UserSettings.Load().FPSTarget > 0 ? UserSettings.Load().FPSTarget : 500.0;
+
+            while (!Raylib.WindowShouldClose())
+            {
+                DrainPendingIpcCommands();
+                if (Raylib.IsWindowFocused() && Raylib.IsKeyPressed(KeyboardKey.Escape)) break;
+
+                PollDroppedChartFiles();
+                ProcessPendingChartLoad();
+
+                bool isWindowActive = (Raylib.IsWindowFocused() || _isModalDragging) && !Raylib.IsWindowMinimized();
+                UpdateBackgroundPauseState(isWindowActive);
+
+                // Throttle frame rate when unfocused or minimized to keep CPU cool
+                double effectiveTargetFps = isWindowActive ? targetFps : Math.Min(60.0, targetFps);
+                float dt = (float)PreciseFrameLimit(ref _lastFrameTick, effectiveTargetFps);
+                _audio.Update();
+                _engine.IsWindowFocused = isWindowActive;
+                _engine.Update(dt);
+
+                Raylib.BeginDrawing();
+                Raylib.ClearBackground(new Color(0, 96, 128, 255));
+                _engine.Draw();
+                Raylib.EndDrawing();
+
+                if (ShouldExitAfterTestFrames(ref testFrameCounter)) break;
+            }
+        }
+
+        private void DrainPendingIpcCommands()
+        {
+            while (_pendingIpcCommands.TryDequeue(out var ipcArgs))
+            {
+                ProcessCommandLineArgs(ipcArgs, isInitial: false);
+            }
+        }
+
+        private void PollDroppedChartFiles()
+        {
+            if (!Raylib.IsFileDropped()) return;
+
+            string[] droppedFiles = Raylib.GetDroppedFiles();
+            foreach (string file in droppedFiles)
+            {
+                if (IsSupportedDroppedChart(file))
+                {
+                    _pendingFileToLoad = file;
+                    break;
+                }
+            }
+        }
+
+        private static bool IsSupportedDroppedChart(string file)
+        {
+            if (string.IsNullOrEmpty(file)) return false;
+            return file.EndsWith(".bms", StringComparison.OrdinalIgnoreCase) ||
+                   file.EndsWith(".bme", StringComparison.OrdinalIgnoreCase) ||
+                   file.EndsWith(".bml", StringComparison.OrdinalIgnoreCase) ||
+                   file.EndsWith(".ojn", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void ProcessPendingChartLoad()
+        {
+            if (_pendingFileToLoad == null) return;
+
+            string file = _pendingFileToLoad;
+            OjnDifficulty? diff = _pendingDifficultyToLoad >= 0 ? (OjnDifficulty)_pendingDifficultyToLoad : null;
+            _pendingFileToLoad = null;
+            _pendingDifficultyToLoad = -1;
+            LoadBmsFile(file, diff);
+        }
+
+        private void UpdateBackgroundPauseState(bool isWindowActive)
+        {
+            if (!isWindowActive)
+            {
+                if (_engine.IsPlaying && !_pausedDueToBackground)
+                {
+                    _pausedDueToBackground = true;
+                    _engine.Pause();
+                }
+                return;
+            }
+
+            if (_pausedDueToBackground)
+            {
+                _pausedDueToBackground = false;
+                if (_engine.CanResume())
+                {
+                    _engine.Resume();
+                }
+            }
+        }
+
+        private static bool ShouldExitAfterTestFrames(ref int testFrameCounter)
+        {
+            string? testExitEnv = Environment.GetEnvironmentVariable("O2_TEST_EXIT_FRAMES");
+            return testExitEnv != null && int.TryParse(testExitEnv, out int maxFrames) && ++testFrameCounter >= maxFrames;
+        }
+
+        private void CleanupBeforeExit(IntPtr hwnd, SubclassProc subclassProc, CancellationTokenSource ipcCancelSource)
+        {
+            if (hwnd != IntPtr.Zero)
+            {
+                KillTimer(hwnd, (IntPtr)DragTimerId);
+                RemoveWindowSubclass(hwnd, subclassProc, (UIntPtr)1);
+            }
+
+            ipcCancelSource.Cancel();
+            _audio.StopAll();
+            _audio.Dispose();
+            _engine?.Dispose();
+            Raylib.CloseWindow();
         }
 
         private IntPtr WindowSubclass(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
@@ -346,7 +370,19 @@ namespace O2Play
             return DefSubclassProc(hWnd, uMsg, wParam, lParam);
         }
 
-        private static unsafe IntPtr GetHwnd() => (IntPtr)Raylib.GetWindowHandle();
+        private static IntPtr GetHwnd() => GetRaylibWindowHandle();
+
+        private static void ApplyExecutableIcon(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            IntPtr hModule = GetModuleHandleW(null);
+            if (hModule == IntPtr.Zero) return;
+
+            IntPtr hIconBig = LoadImageW(hModule, IDI_APP_ICON, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+            IntPtr hIconSmall = LoadImageW(hModule, IDI_APP_ICON, IMAGE_ICON, 16, 16, LR_SHARED);
+            if (hIconBig != IntPtr.Zero) SendMessage(hWnd, WM_SETICON, new IntPtr(1), hIconBig);
+            if (hIconSmall != IntPtr.Zero) SendMessage(hWnd, WM_SETICON, IntPtr.Zero, hIconSmall);
+        }
 
         private static double PreciseFrameLimit(ref long prevTick, double maxFrameRate)
         {
@@ -414,46 +450,42 @@ namespace O2Play
                 Raylib.SetWindowTitle($"O2Viewer - {songTitle}{diffSuffix}");
 
                 _engine?.LoadChart(_chart);
-
-                bool isWindowActive = Raylib.IsWindowFocused() && !Raylib.IsWindowMinimized();
-                if (isWindowActive)
-                {
-                    _pausedDueToBackground = false;
-                    if (_engine != null)
-                    {
-                        _engine.IsPlaying = true;
-                        _audio.Resume();
-                    }
-                }
-                else
-                {
-                    _pausedDueToBackground = true;
-                    if (_engine != null) _engine.IsPlaying = false;
-                    _audio.Pause();
-                }
-
-                // Auto-play from command-line (-P -N<measure>)
-                if (_cmdPlay && _engine != null)
-                {
-                    _pausedDueToBackground = false;
-                    _engine.IsPlaying = true;
-                    if (_cmdMeasure > 0)
-                    {
-                        double targetTime = _chart.TickToSeconds(_cmdMeasure * 192.0);
-                        _engine.SeekTo(targetTime);
-                    }
-                    else
-                    {
-                        _engine.SeekTo(0);
-                    }
-                    _engine.Audio.Resume();
-                    _cmdPlay = false; // Reset so dialog opens don't auto-play
-                }
+                ApplyInitialPlaybackState();
             }
             catch (Exception ex)
             {
                 System.Windows.Forms.MessageBox.Show("Error loading BMS file: " + ex.Message, "Error", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error);
             }
+        }
+
+        private void ApplyInitialPlaybackState()
+        {
+            bool isWindowActive = Raylib.IsWindowFocused() && !Raylib.IsWindowMinimized();
+            if (isWindowActive)
+            {
+                _pausedDueToBackground = false;
+                if (_engine != null)
+                {
+                    _engine.IsPlaying = true;
+                    _audio.Resume();
+                }
+            }
+            else
+            {
+                _pausedDueToBackground = true;
+                if (_engine != null) _engine.IsPlaying = false;
+                _audio.Pause();
+            }
+
+            // Auto-play from command-line (-P -N<measure>)
+            if (!_cmdPlay || _engine == null) return;
+
+            _pausedDueToBackground = false;
+            _engine.IsPlaying = true;
+            double targetTime = _cmdMeasure > 0 ? _chart.TickToSeconds(_cmdMeasure * 192.0) : 0;
+            _engine.SeekTo(targetTime);
+            _engine.Audio.Resume();
+            _cmdPlay = false; // Reset so dialog opens don't auto-play
         }
 
         public void ChangeOjnDifficulty(OjnDifficulty diff)
@@ -519,7 +551,14 @@ namespace O2Play
             {
                 if (mutex != null)
                 {
-                    try { mutex.ReleaseMutex(); } catch { }
+                    try
+                    {
+                        mutex.ReleaseMutex();
+                    }
+                    catch (ApplicationException)
+                    {
+                        // Ignore if mutex ownership was not held by this thread during shutdown.
+                    }
                     mutex.Dispose();
                 }
             }

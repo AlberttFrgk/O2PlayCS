@@ -1,12 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using ManagedBass;
 
 namespace O2Play
 {
-    public class AudioEngine : IDisposable
+    public sealed class AudioEngine : IDisposable
     {
         private readonly Dictionary<int, int> _sampleHandles = new();
         private readonly Dictionary<int, float> _sampleFrequencies = new();
@@ -38,7 +39,7 @@ namespace O2Play
             return ch;
         }
 
-        public class ArchiveAudioCache
+        public sealed class ArchiveAudioCache
         {
             public string ArchivePath { get; set; } = string.Empty;
             public DateTime LastWriteTime { get; set; }
@@ -62,8 +63,12 @@ namespace O2Play
         {
             get
             {
-                foreach (int k in _bgmTracks.Keys) return k;
-                foreach (int k in _bgmBytes.Keys) return k;
+                using var trackEnum = _bgmTracks.Keys.GetEnumerator();
+                if (trackEnum.MoveNext()) return trackEnum.Current;
+
+                using var bytesEnum = _bgmBytes.Keys.GetEnumerator();
+                if (bytesEnum.MoveNext()) return bytesEnum.Current;
+
                 return -1;
             }
         }
@@ -123,7 +128,7 @@ namespace O2Play
         public bool IsPaused => _isPaused;
         public bool IsBgmPlaying => _bgmStream != 0 && Bass.ChannelIsActive(_bgmStream) == PlaybackState.Playing;
 
-        public double OutputLatencySeconds => 0.0;
+        public static double OutputLatencySeconds => 0.0;
 
         public bool IsBgmFinished()
         {
@@ -267,12 +272,9 @@ namespace O2Play
                 Bass.Configure((Configuration)50, 1); // BASS_CONFIG_DEV_NONSTOP
                 Bass.Configure(Configuration.FloatDSP, true);
 
-                if (!Bass.Init(-1, 48000, DeviceInitFlags.Default, IntPtr.Zero))
+                if (!Bass.Init(-1, 48000, DeviceInitFlags.Default, IntPtr.Zero) && Bass.LastError != Errors.Already)
                 {
-                    if (Bass.LastError != Errors.Already)
-                    {
-                        Logger.Warn($"[AudioEngine] Bass.Init note: {Bass.LastError}");
-                    }
+                    Logger.Warn($"[AudioEngine] Bass.Init note: {Bass.LastError}");
                 }
             }
             catch (Exception ex)
@@ -283,7 +285,7 @@ namespace O2Play
             PrepareBass();
         }
 
-        private void PrepareBass()
+        private static void PrepareBass()
         {
             try
             {
@@ -301,7 +303,10 @@ namespace O2Play
                     Bass.SampleFree(bootSample);
                 }
             }
-            catch { }
+            catch (Exception)
+            {
+                // Device pre-warm is strictly best-effort; playback still works if it fails.
+            }
         }
 
         private void FreeSampleIfUnused(int sampleToFree, int excludingIndex)
@@ -389,13 +394,19 @@ namespace O2Play
                 var info = new SampleInfo();
                 if (Bass.SampleGetInfo(handle, info) && info.Frequency > 0 && info.Channels > 0)
                 {
-                    int bytesPerSample = (info.Flags & BassFlags.Byte) != 0 ? 1
-                                       : (info.Flags & BassFlags.Float) != 0 ? 4 : 2;
+                    int bytesPerSample = GetBytesPerSample(info.Flags);
                     seconds = info.Length / (double)((long)info.Frequency * info.Channels * bytesPerSample);
                 }
             }
             _sampleDurationCache[index] = seconds;
             return seconds;
+        }
+
+        private static int GetBytesPerSample(BassFlags flags)
+        {
+            if ((flags & BassFlags.Byte) != 0) return 1;
+            if ((flags & BassFlags.Float) != 0) return 4;
+            return 2;
         }
         public double GetBgmDuration(int index) => _bgmDurations.TryGetValue(index, out double d) ? d : 0.0;
 
@@ -440,7 +451,7 @@ namespace O2Play
         {
             unchecked
             {
-                long hash = (long)2166136261L;
+                long hash = 2166136261L;
                 hash = (hash ^ data.Length) * 16777619L;
                 if (data.Length <= 1024)
                 {
@@ -461,6 +472,30 @@ namespace O2Play
             }
         }
 
+        private static double ProbePinnedStreamDuration(byte[] data)
+        {
+            GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+            try
+            {
+                int probe = Bass.CreateStream(pin.AddrOfPinnedObject(), 0, data.Length, BassFlags.Decode);
+                if (probe == 0) return 0.0;
+
+                long lenBytes = Bass.ChannelGetLength(probe);
+                double totalSec = Bass.ChannelBytes2Seconds(probe, lenBytes);
+                Bass.StreamFree(probe);
+                return Math.Max(totalSec, 0.0);
+            }
+            catch (Exception)
+            {
+                // Return 0.0 when BASS fails to probe malformed or unsupported stream data.
+                return 0.0;
+            }
+            finally
+            {
+                pin.Free();
+            }
+        }
+
         public void LoadSoundFromBytes(int index, byte[] data, string name = "", bool forceBgm = false)
         {
             if (data == null || data.Length == 0) return;
@@ -469,23 +504,8 @@ namespace O2Play
             {
                 if (forceBgm)
                 {
-                    double totalSec = 0.0;
-                    GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-                    try
-                    {
-                        int probe = Bass.CreateStream(pin.AddrOfPinnedObject(), 0, data.Length, BassFlags.Decode);
-                        if (probe != 0)
-                        {
-                            long lenBytes = Bass.ChannelGetLength(probe);
-                            totalSec = Bass.ChannelBytes2Seconds(probe, lenBytes);
-                            Bass.StreamFree(probe);
-                        }
-                    }
-                    catch { }
-                    finally { pin.Free(); }
-
                     _bgmBytes[index] = data;
-                    _bgmDurations[index] = Math.Max(totalSec, 0.0);
+                    _bgmDurations[index] = ProbePinnedStreamDuration(data);
                     return;
                 }
 
@@ -518,7 +538,33 @@ namespace O2Play
             if (string.IsNullOrEmpty(archivePath) || samples == null || samples.Count == 0) return;
 
             DateTime lastWrite = File.Exists(archivePath) ? File.GetLastWriteTimeUtc(archivePath) : DateTime.MinValue;
+            if (TryActivateCachedArchive(archivePath, lastWrite))
+            {
+                return;
+            }
 
+            var newArchive = new ArchiveAudioCache
+            {
+                ArchivePath = archivePath,
+                LastWriteTime = lastWrite,
+                IsSingleSampleBgm = samples.Count == 1
+            };
+
+            if (newArchive.IsSingleSampleBgm)
+            {
+                PopulateSingleSampleArchive(newArchive, samples);
+            }
+            else
+            {
+                PopulateMultiSampleArchive(newArchive, samples);
+            }
+
+            StoreAndEvictCachedArchive(archivePath, newArchive);
+            ActivateArchive(newArchive);
+        }
+
+        private bool TryActivateCachedArchive(string archivePath, DateTime lastWrite)
+        {
             lock (_cachedArchives)
             {
                 if (_cachedArchives.TryGetValue(archivePath, out var cached) && cached.LastWriteTime == lastWrite)
@@ -526,108 +572,84 @@ namespace O2Play
                     _archiveLruOrder.Remove(archivePath);
                     _archiveLruOrder.Add(archivePath);
                     ActivateArchive(cached);
-                    return;
+                    return true;
                 }
             }
+            return false;
+        }
 
-            var newArchive = new ArchiveAudioCache
+        private static void PopulateSingleSampleArchive(ArchiveAudioCache newArchive, Dictionary<int, byte[]> samples)
+        {
+            foreach (var kvp in samples)
             {
-                ArchivePath = archivePath,
-                LastWriteTime = lastWrite
-            };
+                byte[] data = kvp.Value;
+                if (data == null || data.Length == 0) continue;
 
-            bool isSingleSample = (samples.Count == 1);
-            newArchive.IsSingleSampleBgm = isSingleSample;
+                newArchive.BgmBytes[kvp.Key] = data;
+                newArchive.BgmDurations[kvp.Key] = ProbePinnedStreamDuration(data);
 
-            if (isSingleSample)
-            {
-                foreach (var kvp in samples)
+                int sampleHandle = Bass.SampleLoad(data, 0, data.Length, MAX_SAMPLE, BassFlags.SampleOverrideLongestPlaying);
+                if (sampleHandle == 0) continue;
+
+                newArchive.SampleHandles[kvp.Key] = sampleHandle;
+                var info = new SampleInfo();
+                if (Bass.SampleGetInfo(sampleHandle, info))
                 {
-                    int index = kvp.Key;
-                    byte[] data = kvp.Value;
-                    if (data == null || data.Length == 0) continue;
-
-                    double totalSec = 0.0;
-                    GCHandle pin = GCHandle.Alloc(data, GCHandleType.Pinned);
-                    try
-                    {
-                        int probe = Bass.CreateStream(pin.AddrOfPinnedObject(), 0, data.Length, BassFlags.Decode);
-                        if (probe != 0)
-                        {
-                            long lenBytes = Bass.ChannelGetLength(probe);
-                            totalSec = Bass.ChannelBytes2Seconds(probe, lenBytes);
-                            Bass.StreamFree(probe);
-                        }
-                    }
-                    catch { }
-                    finally { pin.Free(); }
-
-                    newArchive.BgmBytes[index] = data;
-                    newArchive.BgmDurations[index] = Math.Max(totalSec, 0.0);
-
-                    int sampleHandle = Bass.SampleLoad(data, 0, data.Length, MAX_SAMPLE, BassFlags.SampleOverrideLongestPlaying);
-                    if (sampleHandle != 0)
-                    {
-                        newArchive.SampleHandles[index] = sampleHandle;
-                        var info = new SampleInfo();
-                        if (Bass.SampleGetInfo(sampleHandle, info))
-                        {
-                            newArchive.SampleFrequencies[index] = (float)info.Frequency;
-                        }
-                    }
+                    newArchive.SampleFrequencies[kvp.Key] = (float)info.Frequency;
                 }
+            }
+        }
+
+        private static void PopulateMultiSampleArchive(ArchiveAudioCache newArchive, Dictionary<int, byte[]> samples)
+        {
+            // Keysounded O2Jam: all samples are polyphonic audio samples; no fake BGM track
+            foreach (var kvp in samples)
+            {
+                LoadOrReuseArchiveSample(newArchive, kvp.Key, kvp.Value);
+            }
+        }
+
+        private static void LoadOrReuseArchiveSample(ArchiveAudioCache newArchive, int index, byte[] data)
+        {
+            if (data == null || data.Length == 0) return;
+
+            long hash = ComputeFastHash(data);
+            if (newArchive.ContentHashToSample.TryGetValue(hash, out int existingHandle))
+            {
+                newArchive.SampleHandles[index] = existingHandle;
+                var cachedInfo = new SampleInfo();
+                newArchive.SampleFrequencies[index] = Bass.SampleGetInfo(existingHandle, cachedInfo)
+                    ? (float)cachedInfo.Frequency
+                    : 48000f;
+                return;
+            }
+
+            int sampleHandle = Bass.SampleLoad(data, 0, data.Length, MAX_SAMPLE, BassFlags.SampleOverrideLongestPlaying);
+            if (sampleHandle == 0)
+            {
+                Logger.Warn($"[AudioEngine] Failed to load sample {index} from archive: {Bass.LastError}");
+                return;
+            }
+
+            newArchive.ContentHashToSample[hash] = sampleHandle;
+            newArchive.SampleHandles[index] = sampleHandle;
+
+            var info = new SampleInfo();
+            if (Bass.SampleGetInfo(sampleHandle, info))
+            {
+                info.Max = MAX_SAMPLE;
+                info.Flags &= ~BassFlags.Loop;
+                Bass.SampleSetInfo(sampleHandle, info);
+                newArchive.SampleFrequencies[index] = (float)info.Frequency;
             }
             else
             {
-                // Keysounded O2Jam: all samples are polyphonic audio samples; no fake BGM track
-                foreach (var kvp in samples)
-                {
-                    int index = kvp.Key;
-                    byte[] data = kvp.Value;
-                    if (data == null || data.Length == 0) continue;
-
-                    long hash = ComputeFastHash(data);
-                    if (newArchive.ContentHashToSample.TryGetValue(hash, out int existingHandle))
-                    {
-                        newArchive.SampleHandles[index] = existingHandle;
-                        var info = new SampleInfo();
-                        if (Bass.SampleGetInfo(existingHandle, info))
-                        {
-                            newArchive.SampleFrequencies[index] = (float)info.Frequency;
-                        }
-                        else
-                        {
-                            newArchive.SampleFrequencies[index] = 48000f;
-                        }
-                        continue;
-                    }
-
-                    int sampleHandle = Bass.SampleLoad(data, 0, data.Length, MAX_SAMPLE, BassFlags.SampleOverrideLongestPlaying);
-                    if (sampleHandle != 0)
-                    {
-                        newArchive.ContentHashToSample[hash] = sampleHandle;
-                        newArchive.SampleHandles[index] = sampleHandle;
-
-                        var info = new SampleInfo();
-                        if (Bass.SampleGetInfo(sampleHandle, info))
-                        {
-                            info.Max = MAX_SAMPLE;
-                            info.Flags &= ~BassFlags.Loop;
-                            Bass.SampleSetInfo(sampleHandle, info);
-                            newArchive.SampleFrequencies[index] = (float)info.Frequency;
-                        }
-                        else
-                        {
-                            newArchive.SampleFrequencies[index] = 48000f;
-                        }
-                    }
-                    else
-                    {
-                        Logger.Warn($"[AudioEngine] Failed to load sample {index} from archive: {Bass.LastError}");
-                    }
-                }
+                newArchive.SampleFrequencies[index] = 48000f;
             }
+        }
 
+        private void StoreAndEvictCachedArchive(string archivePath, ArchiveAudioCache newArchive)
+        {
             lock (_cachedArchives)
             {
                 while (_cachedArchives.Count >= MAX_CACHED_ARCHIVES && _archiveLruOrder.Count > 0)
@@ -645,8 +667,6 @@ namespace O2Play
                 _archiveLruOrder.Remove(archivePath);
                 _archiveLruOrder.Add(archivePath);
             }
-
-            ActivateArchive(newArchive);
         }
 
         private void ActivateArchive(ArchiveAudioCache archive)
@@ -679,13 +699,9 @@ namespace O2Play
 
         private static void FreeArchiveNativeHandles(ArchiveAudioCache archive)
         {
-            var uniqueHandles = new HashSet<int>(archive.SampleHandles.Values);
-            foreach (var handle in uniqueHandles)
+            foreach (var handle in archive.SampleHandles.Values.Distinct().Where(h => h != 0))
             {
-                if (handle != 0)
-                {
-                    Bass.SampleFree(handle);
-                }
+                Bass.SampleFree(handle);
             }
             archive.SampleHandles.Clear();
             archive.ContentHashToSample.Clear();
@@ -705,16 +721,7 @@ namespace O2Play
                 }
             }
 
-            var toFree = new HashSet<int>();
-            foreach (var h in _sampleHandles.Values)
-            {
-                if (!cachedHandles.Contains(h))
-                {
-                    toFree.Add(h);
-                }
-            }
-
-            foreach (var h in toFree)
+            foreach (var h in _sampleHandles.Values.Where(h => !cachedHandles.Contains(h)).Distinct())
             {
                 Bass.SampleFree(h);
             }
@@ -767,41 +774,55 @@ namespace O2Play
             // Strip BassFlags.Loop so the channel plays as a strict non-looping one-shot
             Bass.ChannelFlags(ch, 0, BassFlags.Loop);
 
-            float baseFreq = _sampleFrequencies.TryGetValue(index, out float f) ? f : 0f;
-            if (baseFreq <= 0f)
-            {
-                var info = new SampleInfo();
-                if (Bass.SampleGetInfo(sampleHandle, info))
-                {
-                    baseFreq = (float)info.Frequency;
-                    _sampleFrequencies[index] = baseFreq;
-                }
-                else
-                {
-                    baseFreq = 48000f;
-                }
-            }
-            float targetFreq = baseFreq * _musicSpeed;
-
-            Bass.ChannelSetAttribute(ch, ChannelAttribute.Frequency, targetFreq);
+            float baseFreq = ResolveSampleBaseFrequency(index, sampleHandle);
+            Bass.ChannelSetAttribute(ch, ChannelAttribute.Frequency, baseFreq * _musicSpeed);
             Bass.ChannelSetAttribute(ch, ChannelAttribute.Volume, Math.Clamp(volume, 0.0f, 1.0f));
             Bass.ChannelSetAttribute(ch, ChannelAttribute.Pan, Math.Clamp(pan, -1.0f, 1.0f));
 
-            if (offsetSeconds > 0.0)
+            if (!StartSampleChannelPlayback(ch, offsetSeconds)) return;
+
+            RecordActiveChannel(ch, index, isBackground, baseFreq, baseVolume);
+        }
+
+        private float ResolveSampleBaseFrequency(int index, int sampleHandle)
+        {
+            if (_sampleFrequencies.TryGetValue(index, out float baseFreq) && baseFreq > 0f)
             {
-                long bytePos = Bass.ChannelSeconds2Bytes(ch, offsetSeconds);
-                if (bytePos < 0 || !Bass.ChannelSetPosition(ch, bytePos))
-                {
-                    Bass.ChannelStop(ch);
-                    return;
-                }
-                Bass.ChannelPlay(ch, Restart: false);
-            }
-            else
-            {
-                Bass.ChannelPlay(ch, Restart: true);
+                return baseFreq;
             }
 
+            var info = new SampleInfo();
+            if (Bass.SampleGetInfo(sampleHandle, info))
+            {
+                baseFreq = (float)info.Frequency;
+                _sampleFrequencies[index] = baseFreq;
+                return baseFreq;
+            }
+
+            return 48000f;
+        }
+
+        private static bool StartSampleChannelPlayback(int ch, double offsetSeconds)
+        {
+            if (offsetSeconds <= 0.0)
+            {
+                Bass.ChannelPlay(ch, Restart: true);
+                return true;
+            }
+
+            long bytePos = Bass.ChannelSeconds2Bytes(ch, offsetSeconds);
+            if (bytePos < 0 || !Bass.ChannelSetPosition(ch, bytePos))
+            {
+                Bass.ChannelStop(ch);
+                return false;
+            }
+
+            Bass.ChannelPlay(ch, Restart: false);
+            return true;
+        }
+
+        private void RecordActiveChannel(int ch, int index, bool isBackground, float baseFreq, float baseVolume)
+        {
             lock (_activeChannels)
             {
                 if (!_activeChannels.Contains(ch))
@@ -873,103 +894,115 @@ namespace O2Play
                 bool trackChanged = (_currentBgmIndex != index || _bgmStream == 0);
                 if (trackChanged)
                 {
-                    StopBgmInternal();
-
-                    _currentBgmIndex = index;
-                    if (isFile && filePath != null)
-                    {
-                        _bgmStream = Bass.CreateStream(filePath, 0, 0, BassFlags.Prescan);
-                        if (_bgmStream == 0)
-                        {
-                            _bgmStream = Bass.CreateStream(filePath, 0, 0, BassFlags.Default);
-                        }
-                    }
-                    else if (isBytes && byteData != null)
-                    {
-                        if (_pinnedBgmHandle.IsAllocated)
-                        {
-                            _pinnedBgmHandle.Free();
-                        }
-                        _pinnedBgmHandle = GCHandle.Alloc(byteData, GCHandleType.Pinned);
-                        _bgmStream = Bass.CreateStream(_pinnedBgmHandle.AddrOfPinnedObject(), 0, byteData.Length, BassFlags.Prescan);
-                        if (_bgmStream == 0)
-                        {
-                            _bgmStream = Bass.CreateStream(_pinnedBgmHandle.AddrOfPinnedObject(), 0, byteData.Length, BassFlags.Default);
-                        }
-                    }
-
-                    if (_bgmStream != 0)
-                    {
-                        Bass.ChannelFlags(_bgmStream, 0, BassFlags.Loop);
-                        Bass.ChannelSetSync(_bgmStream, SyncFlags.End | SyncFlags.Mixtime, 0, _bgmSyncEnd, IntPtr.Zero);
-                        _bgmFinished = false;
-                        if (Bass.ChannelGetAttribute(_bgmStream, ChannelAttribute.Frequency, out float bFreq) && bFreq > 0f)
-                        {
-                            _bgmBaseFreq = bFreq;
-                        }
-                        else
-                        {
-                            _bgmBaseFreq = 48000f;
-                        }
-                        Bass.ChannelSetAttribute(_bgmStream, ChannelAttribute.Frequency, _bgmBaseFreq * _musicSpeed);
-                        Bass.ChannelSetAttribute(_bgmStream, ChannelAttribute.Volume, _isBgmEnabled ? 1.0f : 0.0f);
-                    }
+                    CreateBgmStreamForTrack(index, isFile, filePath, isBytes, byteData);
+                    ConfigureNewBgmStream();
                 }
 
-                if (_bgmStream != 0)
+                if (_bgmStream != 0 && TryPositionBgmStream(index, offsetSeconds, trackChanged))
                 {
-                    long totalBytes = Bass.ChannelGetLength(_bgmStream);
-                    double totalSec = Bass.ChannelBytes2Seconds(_bgmStream, totalBytes);
-                    double targetSec = Math.Clamp(offsetSeconds, 0, totalSec);
-
-                    if (targetSec < totalSec - 0.05)
-                    {
-                        _bgmFinished = false;
-                        long curPosBytes = Bass.ChannelGetPosition(_bgmStream);
-                        double curSec = Bass.ChannelBytes2Seconds(_bgmStream, curPosBytes);
-                        if (!trackChanged && Math.Abs(curSec - targetSec) < 0.15 && Bass.ChannelIsActive(_bgmStream) == PlaybackState.Playing)
-                        {
-                            // Already actively playing at the right position; do not re-seek or restart
-                            return;
-                        }
-
-                        long targetByte = Bass.ChannelSeconds2Bytes(_bgmStream, targetSec);
-                        if (!Bass.ChannelSetPosition(_bgmStream, targetByte))
-                        {
-                            Logger.Warn($"[AudioEngine] BGM {index}: seek to {targetSec:F2}s failed: {Bass.LastError}");
-                        }
-                        Bass.ChannelUpdate(_bgmStream, 0);
-                    }
-                    else
-                    {
-                        Bass.ChannelPause(_bgmStream);
-                        _bgmArmed = false;
-                        _bgmFinished = true;
-                        return;
-                    }
-
-                    Bass.ChannelSetAttribute(_bgmStream, ChannelAttribute.Volume, _isBgmEnabled ? 1.0f : 0.0f);
-
-                    // "play" = the BGM should be audible at this position. If the device is paused we only
-                    // arm it; Resume() starts it from exactly this position.
-                    _bgmArmed = play;
-                    if (play && !_isPaused)
-                    {
-                        if (Bass.ChannelIsActive(_bgmStream) != PlaybackState.Playing)
-                        {
-                            _bgmFinished = false;
-                            Bass.ChannelPlay(_bgmStream, false);
-                        }
-                    }
-                    else if (Bass.ChannelIsActive(_bgmStream) == PlaybackState.Playing)
-                    {
-                        Bass.ChannelPause(_bgmStream);
-                    }
+                    ApplyBgmPlaybackState(play);
                 }
             }
             catch (Exception ex)
             {
                 Logger.Error($"[AudioEngine] Error playing BGM {index}: {ex.Message}");
+            }
+        }
+
+        private void CreateBgmStreamForTrack(int index, bool isFile, string? filePath, bool isBytes, byte[]? byteData)
+        {
+            StopBgmInternal();
+            _currentBgmIndex = index;
+
+            if (isFile && filePath != null)
+            {
+                _bgmStream = Bass.CreateStream(filePath, 0, 0, BassFlags.Prescan);
+                if (_bgmStream == 0)
+                {
+                    _bgmStream = Bass.CreateStream(filePath, 0, 0, BassFlags.Default);
+                }
+                return;
+            }
+
+            if (isBytes && byteData != null)
+            {
+                if (_pinnedBgmHandle.IsAllocated)
+                {
+                    _pinnedBgmHandle.Free();
+                }
+                _pinnedBgmHandle = GCHandle.Alloc(byteData, GCHandleType.Pinned);
+                _bgmStream = Bass.CreateStream(_pinnedBgmHandle.AddrOfPinnedObject(), 0, byteData.Length, BassFlags.Prescan);
+                if (_bgmStream == 0)
+                {
+                    _bgmStream = Bass.CreateStream(_pinnedBgmHandle.AddrOfPinnedObject(), 0, byteData.Length, BassFlags.Default);
+                }
+            }
+        }
+
+        private void ConfigureNewBgmStream()
+        {
+            if (_bgmStream == 0) return;
+
+            Bass.ChannelFlags(_bgmStream, 0, BassFlags.Loop);
+            Bass.ChannelSetSync(_bgmStream, SyncFlags.End | SyncFlags.Mixtime, 0, _bgmSyncEnd, IntPtr.Zero);
+            _bgmFinished = false;
+            _bgmBaseFreq = Bass.ChannelGetAttribute(_bgmStream, ChannelAttribute.Frequency, out float bFreq) && bFreq > 0f
+                ? bFreq
+                : 48000f;
+            Bass.ChannelSetAttribute(_bgmStream, ChannelAttribute.Frequency, _bgmBaseFreq * _musicSpeed);
+            Bass.ChannelSetAttribute(_bgmStream, ChannelAttribute.Volume, _isBgmEnabled ? 1.0f : 0.0f);
+        }
+
+        private bool TryPositionBgmStream(int index, double offsetSeconds, bool trackChanged)
+        {
+            long totalBytes = Bass.ChannelGetLength(_bgmStream);
+            double totalSec = Bass.ChannelBytes2Seconds(_bgmStream, totalBytes);
+            double targetSec = Math.Clamp(offsetSeconds, 0, totalSec);
+
+            if (targetSec >= totalSec - 0.05)
+            {
+                Bass.ChannelPause(_bgmStream);
+                _bgmArmed = false;
+                _bgmFinished = true;
+                return false;
+            }
+
+            _bgmFinished = false;
+            long curPosBytes = Bass.ChannelGetPosition(_bgmStream);
+            double curSec = Bass.ChannelBytes2Seconds(_bgmStream, curPosBytes);
+            if (!trackChanged && Math.Abs(curSec - targetSec) < 0.15 && Bass.ChannelIsActive(_bgmStream) == PlaybackState.Playing)
+            {
+                // Already actively playing at the right position; do not re-seek or restart
+                return false;
+            }
+
+            long targetByte = Bass.ChannelSeconds2Bytes(_bgmStream, targetSec);
+            if (!Bass.ChannelSetPosition(_bgmStream, targetByte))
+            {
+                Logger.Warn($"[AudioEngine] BGM {index}: seek to {targetSec:F2}s failed: {Bass.LastError}");
+            }
+            Bass.ChannelUpdate(_bgmStream, 0);
+            return true;
+        }
+
+        private void ApplyBgmPlaybackState(bool play)
+        {
+            Bass.ChannelSetAttribute(_bgmStream, ChannelAttribute.Volume, _isBgmEnabled ? 1.0f : 0.0f);
+
+            // "play" = the BGM should be audible at this position. If the device is paused we only
+            // arm it; Resume() starts it from exactly this position.
+            _bgmArmed = play;
+            if (play && !_isPaused)
+            {
+                if (Bass.ChannelIsActive(_bgmStream) != PlaybackState.Playing)
+                {
+                    _bgmFinished = false;
+                    Bass.ChannelPlay(_bgmStream, false);
+                }
+            }
+            else if (Bass.ChannelIsActive(_bgmStream) == PlaybackState.Playing)
+            {
+                Bass.ChannelPause(_bgmStream);
             }
         }
 
@@ -1074,28 +1107,7 @@ namespace O2Play
 
         public void Update()
         {
-            if (_bgmStream != 0)
-            {
-                if (_bgmFinished || Bass.ChannelIsActive(_bgmStream) == PlaybackState.Stopped)
-                {
-                    _bgmFinished = true;
-                    _bgmArmed = false;
-                }
-                else
-                {
-                    long lenBytes = Bass.ChannelGetLength(_bgmStream);
-                    if (lenBytes > 0)
-                    {
-                        long posBytes = Bass.ChannelGetPosition(_bgmStream);
-                        long tailBytes = Bass.ChannelSeconds2Bytes(_bgmStream, 0.25);
-                        if (posBytes >= (lenBytes - tailBytes))
-                        {
-                            _bgmFinished = true;
-                            _bgmArmed = false;
-                        }
-                    }
-                }
-            }
+            UpdateBgmCompletionState();
 
             // Prune finished channels every 50ms (or if channel list exceeds 512)
             // This eliminates 95%+ of per-frame BASS native interop calls during rendering.
@@ -1121,6 +1133,29 @@ namespace O2Play
                         _activeChannelSoundIndex.Remove(ch);
                     }
                 }
+            }
+        }
+
+        private void UpdateBgmCompletionState()
+        {
+            if (_bgmStream == 0) return;
+
+            if (_bgmFinished || Bass.ChannelIsActive(_bgmStream) == PlaybackState.Stopped)
+            {
+                _bgmFinished = true;
+                _bgmArmed = false;
+                return;
+            }
+
+            long lenBytes = Bass.ChannelGetLength(_bgmStream);
+            if (lenBytes <= 0) return;
+
+            long posBytes = Bass.ChannelGetPosition(_bgmStream);
+            long tailBytes = Bass.ChannelSeconds2Bytes(_bgmStream, 0.25);
+            if (posBytes >= (lenBytes - tailBytes))
+            {
+                _bgmFinished = true;
+                _bgmArmed = false;
             }
         }
 
@@ -1218,9 +1253,17 @@ namespace O2Play
 
         public void Dispose()
         {
-            if (!_disposed)
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        private void Dispose(bool disposing)
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            if (disposing)
             {
-                _disposed = true;
                 Clear();
                 lock (_cachedArchives)
                 {
@@ -1231,22 +1274,26 @@ namespace O2Play
                     _cachedArchives.Clear();
                     _archiveLruOrder.Clear();
                 }
-                if (_pinnedBgmHandle.IsAllocated)
-                {
-                    _pinnedBgmHandle.Free();
-                }
-                try
-                {
-                    Bass.Free();
-                }
-                catch { }
-                GC.SuppressFinalize(this);
+            }
+
+            if (_pinnedBgmHandle.IsAllocated)
+            {
+                _pinnedBgmHandle.Free();
+            }
+
+            try
+            {
+                Bass.Free();
+            }
+            catch (Exception)
+            {
+                // BASS shutdown failure during process teardown is non-fatal.
             }
         }
 
         ~AudioEngine()
         {
-            Dispose();
+            Dispose(false);
         }
     }
 }

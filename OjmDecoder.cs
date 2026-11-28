@@ -66,6 +66,7 @@ namespace O2Play
             }
         }
 
+        private const long MaxOjmFileBytes = 512L * 1024 * 1024;
         private static readonly Dictionary<string, (DateTime lastWriteTime, Dictionary<int, byte[]> samples)> _archiveCache = new(StringComparer.OrdinalIgnoreCase);
 
         public static Dictionary<int, byte[]> LoadArchive(string filePath)
@@ -75,6 +76,13 @@ namespace O2Play
 
             try
             {
+                var fi = new FileInfo(filePath);
+                if (fi.Length > MaxOjmFileBytes)
+                {
+                    Logger.Error($"[OJM] Archive exceeds max size: '{filePath}'");
+                    return samples;
+                }
+
                 var lastWrite = File.GetLastWriteTimeUtc(filePath);
                 lock (_archiveCache)
                 {

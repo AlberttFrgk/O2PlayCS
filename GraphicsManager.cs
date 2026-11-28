@@ -209,7 +209,7 @@ namespace O2Play
 
         public void DrawNumber(Texture2D tex, int number, int x, int y)
         {
-            Playfield.DrawNumber(tex, number, x, y);
+            PlayfieldRenderer.DrawNumber(tex, number, x, y);
         }
 
         public void Dispose()

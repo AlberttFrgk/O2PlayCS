@@ -31,36 +31,16 @@ namespace O2Play
                     return _cached;
                 }
 
-                // Migrate from legacy settings.json if present
                 if (File.Exists(SettingsJsonPath))
                 {
-                    try
-                    {
-                        string json = File.ReadAllText(SettingsJsonPath);
-                        using var doc = JsonDocument.Parse(json);
-                        var root = doc.RootElement;
-                        if (root.TryGetProperty("PlaySpeed", out var speedProp) && speedProp.TryGetSingle(out float spd))
-                            settings.PlaySpeed = (float)Math.Round(Math.Clamp(spd, 0.25f, 8.0f), 2);
-                        if (root.TryGetProperty("ShowEffect", out var effectProp))
-                            settings.ShowEffect = effectProp.GetBoolean();
-                        if (root.TryGetProperty("AlwaysOnTop", out var alwaysProp))
-                            settings.AlwaysOnTop = alwaysProp.GetBoolean();
-                        if (root.TryGetProperty("FPSTarget", out var fpsProp) && fpsProp.TryGetInt32(out int fps) && fps > 0)
-                            settings.FPSTarget = fps;
-                    }
-                    catch
-                    {
-                    }
-
-                    Save(settings);
-                    try { File.Delete(SettingsJsonPath); } catch { }
-
+                    MigrateLegacyJsonSettings(settings);
                     _cached = settings;
                     return _cached;
                 }
             }
-            catch
+            catch (Exception)
             {
+                // Fall back to default settings when the settings file cannot be read.
             }
 
             _cached = settings;
@@ -68,12 +48,44 @@ namespace O2Play
             return _cached;
         }
 
+        private static void MigrateLegacyJsonSettings(UserSettings settings)
+        {
+            try
+            {
+                string json = File.ReadAllText(SettingsJsonPath);
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("PlaySpeed", out var speedProp) && speedProp.TryGetSingle(out float spd))
+                    settings.PlaySpeed = (float)Math.Round(Math.Clamp(spd, 0.25f, 8.0f), 2);
+                if (root.TryGetProperty("ShowEffect", out var effectProp))
+                    settings.ShowEffect = effectProp.GetBoolean();
+                if (root.TryGetProperty("AlwaysOnTop", out var alwaysProp))
+                    settings.AlwaysOnTop = alwaysProp.GetBoolean();
+                if (root.TryGetProperty("FPSTarget", out var fpsProp) && fpsProp.TryGetInt32(out int fps) && fps > 0)
+                    settings.FPSTarget = fps;
+            }
+            catch (Exception)
+            {
+                // Ignore malformed legacy settings.json and write clean INI defaults instead.
+            }
+
+            Save(settings);
+            try
+            {
+                File.Delete(SettingsJsonPath);
+            }
+            catch (Exception)
+            {
+                // Legacy file cleanup failure does not affect active INI settings.
+            }
+        }
+
         private static void ParseIni(string[] lines, UserSettings settings)
         {
             foreach (var rawLine in lines)
             {
                 string line = rawLine.Trim();
-                if (string.IsNullOrEmpty(line) || line.StartsWith(";") || line.StartsWith("#") || line.StartsWith("["))
+                if (string.IsNullOrEmpty(line) || line.StartsWith(';') || line.StartsWith('#') || line.StartsWith('['))
                     continue;
 
                 int eqIdx = line.IndexOf('=');
@@ -81,29 +93,29 @@ namespace O2Play
 
                 string key = line.Substring(0, eqIdx).Trim();
                 string val = line.Substring(eqIdx + 1).Trim();
+                ApplyIniKeyValue(settings, key, val);
+            }
+        }
 
-                if (key.Equals("AlwaysOnTop", StringComparison.OrdinalIgnoreCase))
-                {
-                    settings.AlwaysOnTop = ParseBool(val, false);
-                }
-                else if (key.Equals("PlaySpeed", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float spd))
-                    {
-                        settings.PlaySpeed = (float)Math.Round(Math.Clamp(spd, 0.25f, 8.0f), 2);
-                    }
-                }
-                else if (key.Equals("ShowEffect", StringComparison.OrdinalIgnoreCase))
-                {
-                    settings.ShowEffect = ParseBool(val, true);
-                }
-                else if (key.Equals("FPSTarget", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (int.TryParse(val, out int fps) && fps > 0)
-                    {
-                        settings.FPSTarget = fps;
-                    }
-                }
+        private static void ApplyIniKeyValue(UserSettings settings, string key, string val)
+        {
+            if (key.Equals("AlwaysOnTop", StringComparison.OrdinalIgnoreCase))
+            {
+                settings.AlwaysOnTop = ParseBool(val, false);
+            }
+            else if (key.Equals("PlaySpeed", StringComparison.OrdinalIgnoreCase) &&
+                     float.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out float spd))
+            {
+                settings.PlaySpeed = (float)Math.Round(Math.Clamp(spd, 0.25f, 8.0f), 2);
+            }
+            else if (key.Equals("ShowEffect", StringComparison.OrdinalIgnoreCase))
+            {
+                settings.ShowEffect = ParseBool(val, true);
+            }
+            else if (key.Equals("FPSTarget", StringComparison.OrdinalIgnoreCase) &&
+                     int.TryParse(val, out int fps) && fps > 0)
+            {
+                settings.FPSTarget = fps;
             }
         }
 
@@ -154,11 +166,12 @@ namespace O2Play
                 sw.WriteLine("[Settings]");
                 sw.WriteLine($"AlwaysOnTop={(settings.AlwaysOnTop ? 1 : 0)}");
                 sw.WriteLine($"FPSTarget={settings.FPSTarget}");
-                sw.WriteLine($"PlaySpeed={(settings.PlaySpeed == 0.25f ? "0.25" : settings.PlaySpeed.ToString("0.0", CultureInfo.InvariantCulture))}");
+                sw.WriteLine($"PlaySpeed={(Math.Abs(settings.PlaySpeed - 0.25f) < 0.001f ? "0.25" : settings.PlaySpeed.ToString("0.0", CultureInfo.InvariantCulture))}");
                 sw.WriteLine($"ShowEffect={(settings.ShowEffect ? 1 : 0)}");
             }
-            catch
+            catch (Exception)
             {
+                // Settings persistence is best-effort; ignore read-only directory or sharing violations.
             }
         }
     }
