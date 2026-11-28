@@ -1,4 +1,5 @@
 # O2Play (O2Viewer)
+
 <img width="393" height="639" alt="asd" src="https://github.com/user-attachments/assets/78792df4-7cd9-4d96-b37a-0fccedcf67c7" />
 
 A modern, high-performance C# / .NET 10 reimplementation of the classic **O2Play / O2Viewer** rhythm game chart player and preview tool. Built with **Raylib** for hardware-accelerated OpenGL rendering and **Un4seen BASS** for sample-accurate audio playback.
@@ -17,23 +18,31 @@ Acts as a standalone player and a drop-in replacement for legacy `o2play.exe` in
 ## ⚙️ Dependency Setup & Building
 
 ### 1. Restore Dependencies
+
 Run this in PowerShell or Command Prompt at the project root:
+
 ```powershell
 dotnet restore
 ```
+
 > Feeds are configured in [`NuGet.Config`] (supports `nuget.org` and local package cache fallback). You can also run [`Setup-Dependencies.bat`].
 
 ### 2. Build the Application
+
 Compile the Release build via CLI:
+
 ```powershell
 dotnet build -c Release
 ```
+
 Or open [`O2Play.sln`] in Visual Studio 2022/2026 or JetBrains Rider, select **Release (x64)**, and press **Ctrl+Shift+B**.
 
 The compiled output will be located in:
+
 ```text
 bin\release\net10.0-windows\
 ```
+
 All required native libraries (`raylib.dll`, `bass.dll`) and embedded assets are automatically copied alongside `O2Play.exe`.
 
 ---
@@ -49,6 +58,7 @@ All required native libraries (`raylib.dll`, `bass.dll`) and embedded assets are
 ## 🎮 Controls & Hotkeys
 
 ### Keyboard Hotkeys
+
 | Key | Action |
 | :--- | :--- |
 | **`Space`** | Toggle Play / Pause |
@@ -59,6 +69,7 @@ All required native libraries (`raylib.dll`, `bass.dll`) and embedded assets are
 | **`Esc`** | Exit O2Play (when window is focused) |
 
 ### Mouse Controls
+
 | Action | Target Area | Description |
 | :--- | :--- | :--- |
 | **Left Click & Drag** | Bottom Progress Bar | Seek / scrub through song position in real-time |
@@ -94,4 +105,3 @@ O2Play.exe [-P] [-N<measure>] [-S] [-EX|-NX|-HX] ["<FilePath>"]
 | `-EX` / `-D0` | Loads Easy (EX) difficulty for `.ojn` files | `-EX "song.ojn"` |
 | `-NX` / `-D1` | Loads Normal (NX) difficulty for `.ojn` files | `-NX "song.ojn"` |
 | `-HX` / `-D2` | Loads Hard (HX) difficulty for `.ojn` files | `-HX "song.ojn"` |
-
